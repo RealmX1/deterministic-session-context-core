@@ -1,0 +1,506 @@
+/**
+ * 多 Harness 确定性会话缩略与用户意图证据核心契约（零 node:* 依赖，浏览器与 Node 通用）。
+ * 全部采用 TypeScript erasable syntax，兼容 Node 24 直接执行与 tsc 构建。
+ */
+
+export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
+
+export type AssistantTier =
+  | "turn_final_response"
+  | "pre_decision_context"
+  | "mid_turn_substantive_analysis"
+  | "mid_turn_narration";
+
+export type MessageAuthorship =
+  | "human_typed"
+  | "human_decision_selection"
+  | "human_decision_note"
+  | "human_plan_verdict"
+  | "human_tool_rejection"
+  | "programmatic_injection"
+  | "agent_authored"
+  | "system_generated";
+
+/** 与 ac08e 严格对齐的 11 个用户意图证据通道。 */
+export type IntentChannel =
+  | "typed_user_prompt"
+  | "structured_question_selected_option"
+  | "structured_question_free_text_note"
+  | "plan_rejection_followup_instruction"
+  | "plan_acceptance_sidelong_endorsement"
+  | "tool_use_rejection"
+  | "agent_posed_decision_question_with_options"
+  | "plan_rejection_repudiated_plan_body"
+  | "user_maintained_agent_instruction_file_section"
+  | "agent_proposed_plan_body_without_recorded_user_verdict"
+  | "programmatic_prompt_injection_declared_by_delivery_layer";
+
+export type IntentChannelConfidence = "high" | "medium" | "low";
+
+export const INTENT_CHANNEL_CONFIDENCE: Readonly<Record<IntentChannel, IntentChannelConfidence>> = {
+  typed_user_prompt: "high",
+  structured_question_free_text_note: "high",
+  plan_rejection_followup_instruction: "high",
+  structured_question_selected_option: "medium",
+  tool_use_rejection: "medium",
+  plan_rejection_repudiated_plan_body: "medium",
+  user_maintained_agent_instruction_file_section: "medium",
+  plan_acceptance_sidelong_endorsement: "low",
+  agent_posed_decision_question_with_options: "low",
+  agent_proposed_plan_body_without_recorded_user_verdict: "low",
+  programmatic_prompt_injection_declared_by_delivery_layer: "low",
+};
+
+export const AGENT_AUTHORED_INTENT_CHANNELS: ReadonlySet<IntentChannel> = new Set<IntentChannel>([
+  "plan_acceptance_sidelong_endorsement",
+  "plan_rejection_repudiated_plan_body",
+  "agent_proposed_plan_body_without_recorded_user_verdict",
+  "agent_posed_decision_question_with_options",
+  "programmatic_prompt_injection_declared_by_delivery_layer",
+]);
+
+export type NoiseDetectorKind =
+  | "machine_authored_rvf_decision_point_banner"
+  | "machine_authored_rvf_dispatch_or_followup_trigger"
+  | "pasted_rvf_handoff_marker_or_body"
+  | "subagent_dispatch_boilerplate_prompt"
+  | "harness_injected_reminder_or_notification_block"
+  | "bare_skill_or_slash_command_invocation_literal"
+  | "duplicate_text_from_forked_transcript_copy"
+  | "acknowledgement_only_prompt_without_extractable_claim";
+
+export interface NoiseFlag {
+  detector: NoiseDetectorKind;
+  reason: string;
+  matchedMarker: string | null;
+  recommendedForRemovalByDefault: boolean;
+  forkCopyEvidenceAnchor?:
+    | "copy_preserved_original_timestamp_and_source_locator"
+    | "copy_written_in_one_second_history_replay_batch";
+  earliestOccurrenceSignalId?: string;
+  earliestOccurrenceTimestampIso?: string | null;
+  duplicateCopyCount?: number;
+}
+
+export type ToolKind =
+  | "read"
+  | "search"
+  | "edit"
+  | "command"
+  | "web"
+  | "agent"
+  | "decision"
+  | "plan"
+  | "other";
+
+export type RawRecordDisposition =
+  | "kept_level0"
+  | "folded_level1_narrative"
+  | "folded_level1_skeleton_level2_body"
+  | "removed_noise_or_meta"
+  | "removed_duplicate_envelope";
+
+export interface RawJsonlLineRecord {
+  /** 1-based 行号 */
+  lineNumber: number;
+  /** UTF-8 字节偏移（单行在原文中的起始字节） */
+  byteOffset: number;
+  /** UTF-8 字节长度 */
+  byteLength: number;
+  /** 脱敏后的单行预览文本 */
+  rawPreview: string;
+  /** 是否 JSON 解析失败 */
+  parseError: boolean;
+  /** 原始记录摘要类型（如 user / assistant / PLANNER_RESPONSE / event_msg:user_message） */
+  recordType: string;
+  timestampIso: string | null;
+  /** 最终在该会话缩略投影中的处置结果 */
+  disposition: RawRecordDisposition;
+  /** 处置原因码 */
+  dispositionReason: string;
+  /** 人类可读的中文处置说明 */
+  dispositionDetail: string;
+  canonicalItemIds: string[];
+  groupId: string | null;
+  level2ItemIds: string[];
+}
+
+export interface SourceSpan {
+  startLine: number;
+  endLine: number;
+  startByteOffset: number;
+  endByteOffset: number;
+  sourceLocator: string;
+}
+
+export interface StructuredDecisionOption {
+  label: string;
+  description: string | null;
+}
+
+export interface StructuredDecisionQuestion {
+  id: string;
+  header: string | null;
+  questionText: string;
+  options: StructuredDecisionOption[];
+  multiSelect: boolean;
+  selectedOptionLabels: string[];
+  freeTextNote: string | null;
+  rawAnswerText: string | null;
+}
+
+export type StructuredDecisionResolutionState =
+  | "answered"
+  | "user_rejected_without_answering"
+  | "abandoned_without_recorded_tool_result"
+  | "pending_or_no_answer_recorded";
+
+export interface CanonicalItemBase {
+  id: string;
+  turnNumber: number;
+  timestampIso: string | null;
+  authorship: MessageAuthorship;
+  sourceSpan: SourceSpan;
+  rawBytes: number;
+  redactionHits: string[];
+}
+
+export interface CanonicalUserPromptItem extends CanonicalItemBase {
+  kind: "user_prompt";
+  text: string;
+  rawTextBeforeUnwrap?: string;
+  promptSource: string | null;
+  programmaticDeclarationSource: string | null;
+  programmaticProvenanceFields: Record<string, string> | null;
+  noiseFlags: NoiseFlag[];
+  isPureAcknowledgement: boolean;
+  isRecommendedForRemovalByDefault: boolean;
+}
+
+export interface CanonicalStructuredDecisionItem extends CanonicalItemBase {
+  kind: "structured_user_decision";
+  decisionToolName: string;
+  toolCallId: string | null;
+  questions: StructuredDecisionQuestion[];
+  resolutionState: StructuredDecisionResolutionState;
+  followupPromptExcerpt: string | null;
+}
+
+export type PlanLifecycleStage =
+  | "proposed"
+  | "approved"
+  | "rejected"
+  | "rejected_followup"
+  | "proposed_without_recorded_verdict";
+
+export interface CanonicalPlanLifecycleItem extends CanonicalItemBase {
+  kind: "plan_lifecycle_event";
+  stage: PlanLifecycleStage;
+  toolCallId: string | null;
+  planText: string | null;
+  planFilePath: string | null;
+  approvalEvidence: string | null;
+  followupInstructionText: string | null;
+}
+
+export interface CanonicalToolRejectionItem extends CanonicalItemBase {
+  kind: "tool_rejection_event";
+  toolCallId: string | null;
+  toolName: string;
+  toolInputSummary: string | null;
+  rejectionText: string;
+}
+
+export interface AssistantClassificationMetrics {
+  nonWhitespaceChars: number;
+  paragraphCount: number;
+  hasMarkdownHeading: boolean;
+  hasMarkdownTable: boolean;
+  hasCodeFence: boolean;
+  listItemCount: number;
+}
+
+export interface CanonicalAssistantMessageItem extends CanonicalItemBase {
+  kind: "assistant_message";
+  text: string;
+  tier: AssistantTier;
+  classificationReason: string;
+  hasNativePhase: boolean;
+  nativePhase: string | null;
+  accompaniedToolNames: string[];
+  metrics: AssistantClassificationMetrics;
+}
+
+export interface CanonicalToolStepItem extends CanonicalItemBase {
+  kind: "tool_step";
+  toolCallId: string | null;
+  toolName: string;
+  toolKind: ToolKind;
+  targetSummary: string;
+  touchedFiles: string[];
+  inputText: string;
+  outputText: string;
+  hasError: boolean;
+  resultLineNumber: number | null;
+}
+
+export interface CanonicalReasoningBlockItem extends CanonicalItemBase {
+  kind: "reasoning_block";
+  summary: string;
+  text: string;
+}
+
+export interface CanonicalSystemEventItem extends CanonicalItemBase {
+  kind: "system_event";
+  systemKind: string;
+  summary: string;
+  text: string;
+  dispositionReason: string;
+  isDuplicateEnvelope: boolean;
+}
+
+export type CanonicalTimelineItem =
+  | CanonicalUserPromptItem
+  | CanonicalStructuredDecisionItem
+  | CanonicalPlanLifecycleItem
+  | CanonicalToolRejectionItem
+  | CanonicalAssistantMessageItem
+  | CanonicalToolStepItem
+  | CanonicalReasoningBlockItem
+  | CanonicalSystemEventItem;
+
+/** Level 1 中直接内联展示的文本项（完整过渡句或被折叠的实质性分析段落）。 */
+export interface ActivityGroupNarrativeEntry {
+  sourceItemId: string;
+  tier: "mid_turn_narration" | "mid_turn_substantive_analysis";
+  timestampIso: string | null;
+  startLine: number;
+  endLine: number;
+  byteLength: number;
+  /** 默认直接保留完整正文；仅超过 4 KiB 安全阀时存前 2 KiB 预览并置 overflowTruncated=true。 */
+  text: string;
+  overflowTruncated: boolean;
+  overflowItemId: string | null;
+  classificationReason: string;
+}
+
+/** Level 1 中展示的工具/推理骨架项，点击/下探指向 Level 2 item-NNN。 */
+export interface ActivityGroupSkeletonItem {
+  itemId: string;
+  sourceItemId: string;
+  kind: "tool_step" | "reasoning_block";
+  timestampIso: string | null;
+  startLine: number;
+  endLine: number;
+  toolName: string | null;
+  toolKind: ToolKind | null;
+  targetSummary: string;
+  hasError: boolean;
+  byteLength: number;
+  preview: string;
+}
+
+/** Level 2 重负载原文对象（对应 items/item-NNN.txt 与 UI 二级展开）。 */
+export interface Level2HeavyItem {
+  itemId: string;
+  groupId: string;
+  sourceItemId: string;
+  kind: "tool_step" | "reasoning_block" | "narrative_overflow";
+  title: string;
+  timestampIso: string | null;
+  startLine: number;
+  endLine: number;
+  startByteOffset: number;
+  endByteOffset: number;
+  byteLength: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface ActivityGroupCounts {
+  totalSteps: number;
+  narrativeCount: number;
+  substantiveFoldedCount: number;
+  toolCount: number;
+  reasoningCount: number;
+  errorCount: number;
+}
+
+export interface ActivityGroup {
+  groupId: string;
+  turnNumber: number;
+  startLine: number;
+  endLine: number;
+  timestampIso: string | null;
+  level1NarrativeEntries: ActivityGroupNarrativeEntry[];
+  level1SkeletonItems: ActivityGroupSkeletonItem[];
+  counts: ActivityGroupCounts;
+  touchedFiles: string[];
+  rawBytes: number;
+  summaryLine: string;
+  sourceItemIds: string[];
+}
+
+export interface ProjectionOptions {
+  /** 是否将第 3 档实质性分析段落保留在 Level 0（默认 true；false 时并入过程组 Level 1）。 */
+  keepSubstantiveMidTurnInLevel0?: boolean;
+  /** 是否过滤纯确认词自由输入（仅作用于自由输入通道，永不误删结构化决策选项；默认 false 在缩略中保留、在严格意图流中标记）。 */
+  dropPureAcknowledgementsInCondensed?: boolean;
+  /** 是否在会话缩略 Level 0 隐藏程序化自提示与机器横幅（默认 true，保留在移除/折叠复核列表）。 */
+  hideProgrammaticInjectionsInCondensed?: boolean;
+  /** Level 1 单条内联叙事安全阀（字节），默认 4096。 */
+  level1NarrativeMaxBytes?: number;
+  /** Level 2 单文件最大字节数，默认 262144（256 KiB）。 */
+  level2ItemMaxBytes?: number;
+  /** 是否对所有文本强制运行 secrets 脱敏（默认 true）。 */
+  redactSecrets?: boolean;
+}
+
+export interface ResolvedProjectionOptions {
+  keepSubstantiveMidTurnInLevel0: boolean;
+  dropPureAcknowledgementsInCondensed: boolean;
+  hideProgrammaticInjectionsInCondensed: boolean;
+  level1NarrativeMaxBytes: number;
+  level2ItemMaxBytes: number;
+  redactSecrets: boolean;
+}
+
+export type Level0Entry =
+  | {
+      entryKind: "canonical_item";
+      itemId: string;
+      item:
+        | CanonicalUserPromptItem
+        | CanonicalStructuredDecisionItem
+        | CanonicalPlanLifecycleItem
+        | CanonicalToolRejectionItem
+        | CanonicalAssistantMessageItem;
+    }
+  | {
+      entryKind: "activity_group";
+      groupId: string;
+      group: ActivityGroup;
+    };
+
+export interface DocumentReaderProjection {
+  level0Entries: Level0Entry[];
+  activityGroupsById: Record<string, ActivityGroup>;
+  level2ItemsById: Record<string, Level2HeavyItem>;
+}
+
+export interface CondensedContextStats {
+  rawLineCount: number;
+  rawTotalBytes: number;
+  level0EntryCount: number;
+  level0PrimaryItemCount: number;
+  activityGroupCount: number;
+  level1NarrativeCount: number;
+  level1SkeletonCount: number;
+  level2ItemCount: number;
+  removedRecordCount: number;
+  condensedMarkdownBytes: number;
+  compressionRatio: number;
+  redactionHitCount: number;
+}
+
+export interface CondensedContextProjection {
+  options: ResolvedProjectionOptions;
+  level0Entries: Level0Entry[];
+  activityGroups: ActivityGroup[];
+  level2Items: Level2HeavyItem[];
+  renderedMarkdown: string;
+  stats: CondensedContextStats;
+}
+
+export interface StrictIntentEvidenceSignal {
+  signalId: string;
+  harness: HarnessKind;
+  channel: IntentChannel;
+  channelConfidence: IntentChannelConfidence;
+  isAgentAuthoredChannel: boolean;
+  text: string;
+  timestampIso: string | null;
+  sourceFile: string;
+  sourceLocator: string;
+  startLine: number;
+  endLine: number;
+  decisionContext: Record<string, unknown>;
+  noiseFlags: NoiseFlag[];
+  isPureAcknowledgement: boolean;
+  isRecommendedForRemovalByDefault: boolean;
+  redactionHits: string[];
+}
+
+export interface StrictIntentEvidenceProjection {
+  schemaVersion: "1.0";
+  harness: HarnessKind;
+  sessionId: string | null;
+  sourceFile: string;
+  completeness: "complete" | "partial_with_known_structural_gaps";
+  knownStructuralGaps: string[];
+  signals: StrictIntentEvidenceSignal[];
+  channelCounts: Partial<Record<IntentChannel, number>>;
+  /** 兼容 cline-kanban TaskMainSessionHandoverMaterial.userIntentContext 的轻量摘要。 */
+  handoverIntentSummary: {
+    highConfidenceHumanSignalsCount: number;
+    structuredDecisionCount: number;
+    planVerdictCount: number;
+    toolRejectionCount: number;
+    topHumanDirectives: string[];
+  };
+}
+
+/** 现行 cline-kanban 4 类投影模拟（用于可视化前后对照，直观揭示旧口径遗漏）。 */
+export interface LegacyKanbanFourKindItem {
+  legacyKind: "user_prompt" | "structured_answer" | "plan_event" | "assistant_final";
+  sourceItemId: string;
+  startLine: number;
+  endLine: number;
+  textPreview: string;
+}
+
+export interface LegacyKanbanMissedItem {
+  sourceItemId: string;
+  kind: string;
+  startLine: number;
+  reasonMissedInLegacy: string;
+  preview: string;
+}
+
+export interface LegacyKanbanComparisonProjection {
+  capturedItems: LegacyKanbanFourKindItem[];
+  missedItems: LegacyKanbanMissedItem[];
+}
+
+export interface SessionMetadata {
+  harness: HarnessKind;
+  sessionId: string | null;
+  cwd: string | null;
+  gitBranch: string | null;
+  modelId: string | null;
+  sourceFile: string;
+  startedAtIso: string | null;
+  endedAtIso: string | null;
+  knownStructuralGaps: string[];
+}
+
+export interface SessionExtractionTrace {
+  schemaVersion: "1.0";
+  metadata: SessionMetadata;
+  options: ResolvedProjectionOptions;
+  rawLines: RawJsonlLineRecord[];
+  canonicalItems: CanonicalTimelineItem[];
+  documentReader: DocumentReaderProjection;
+  condensed: CondensedContextProjection;
+  strictIntent: StrictIntentEvidenceProjection;
+  legacyComparison: LegacyKanbanComparisonProjection;
+}
+
+export const DEFAULT_PROJECTION_OPTIONS: ResolvedProjectionOptions = {
+  keepSubstantiveMidTurnInLevel0: true,
+  dropPureAcknowledgementsInCondensed: false,
+  hideProgrammaticInjectionsInCondensed: true,
+  level1NarrativeMaxBytes: 4096,
+  level2ItemMaxBytes: 262144,
+  redactSecrets: true,
+};

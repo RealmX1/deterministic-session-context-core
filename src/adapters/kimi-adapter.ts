@@ -1,0 +1,413 @@
+/**
+ * Kimi Code wire.jsonl 纯函数适配器（零 node:* 依赖）。
+ * 过滤 agentId === "main"，去重 turn.prompt 与紧随 context.append_message，
+ * 聚合 context.append_loop_event（content.part think/text 与 tool.call / tool.result）。
+ */
+
+import { isRealUserPrompt, normalizePromptForDedup } from "../core/redaction-and-noise.ts";
+import type { RawJsonlLineRecord } from "../core/schema.ts";
+import {
+  asString,
+  asTimestampIso,
+  classifyToolKind,
+  extractTouchedFilesFromArgs,
+  isDecisionToolName,
+  isRecord,
+  makeInitialRawLineRecord,
+  parseRawJsonlLines,
+  spanFromLines,
+  splitKanbanWorkspacePreamble,
+  stringifyCompact,
+  summarizeReasoningText,
+  summarizeToolTarget,
+} from "./shared-utils.ts";
+import type {
+  AdapterDraftItem,
+  AdapterDraftToolStep,
+  AdapterParseOutput,
+} from "./types.ts";
+
+function extractKimiPartsText(parts: unknown): string {
+  if (typeof parts === "string") {
+    return parts;
+  }
+  if (!Array.isArray(parts)) {
+    return "";
+  }
+  const texts: string[] = [];
+  for (const part of parts) {
+    if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+      texts.push(part.text);
+    }
+  }
+  return texts.join("\n").trim();
+}
+
+interface KimiStepBuffer {
+  stepKey: string;
+  timestampIso: string | null;
+  thinkChunks: string[];
+  thinkLines: number[];
+  textChunks: string[];
+  textLines: number[];
+  toolNames: string[];
+}
+
+export function parseKimiTranscript(
+  jsonlText: string,
+  sourceFile = "<memory.jsonl>",
+): AdapterParseOutput {
+  const parsedLines = parseRawJsonlLines(jsonlText);
+  const rawLines: RawJsonlLineRecord[] = [];
+  const draftItems: AdapterDraftItem[] = [];
+
+  let sessionId: string | null = null;
+  let cwd: string | null = null;
+  let modelId: string | null = null;
+
+  const sessionMatch = /session_([0-9a-f-]{8,})/i.exec(sourceFile);
+  if (sessionMatch) {
+    sessionId = sessionMatch[1]!;
+  }
+
+  for (const line of parsedLines) {
+    const val = line.value;
+    if (!val) {
+      rawLines.push(makeInitialRawLineRecord(line, "parse_error", null));
+      continue;
+    }
+    const type = asString(val.type) ?? "unknown";
+    const ev = isRecord(val.event) ? val.event : null;
+    const evType = ev ? asString(ev.type) : null;
+    const recordType = evType ? `${type}:${evType}` : type;
+    const ts = asTimestampIso(val.time) ?? asTimestampIso(val.created_at);
+    rawLines.push(makeInitialRawLineRecord(line, recordType, ts));
+  }
+
+  const rawLineByNo = new Map<number, RawJsonlLineRecord>();
+  for (const r of rawLines) {
+    rawLineByNo.set(r.lineNumber, r);
+  }
+
+  // 记录 turn.prompt 出现次数，抵消紧随的同文 context.append_message (role=user)
+  const seenTurnPrompts = new Map<string, number>();
+  const toolStepByCallId = new Map<string, AdapterDraftToolStep>();
+  const stepBuffers = new Map<string, KimiStepBuffer>();
+  const stepOrder: string[] = [];
+
+  const getOrCreateStep = (stepKey: string, ts: string | null): KimiStepBuffer => {
+    let buf = stepBuffers.get(stepKey);
+    if (!buf) {
+      buf = {
+        stepKey,
+        timestampIso: ts,
+        thinkChunks: [],
+        thinkLines: [],
+        textChunks: [],
+        textLines: [],
+        toolNames: [],
+      };
+      stepBuffers.set(stepKey, buf);
+      stepOrder.push(stepKey);
+    }
+    return buf;
+  };
+
+  for (const line of parsedLines) {
+    const val = line.value;
+    if (!val) {
+      continue;
+    }
+    const rawRec = rawLineByNo.get(line.lineNumber)!;
+    const type = asString(val.type) ?? "unknown";
+    const agentId = asString(val.agentId);
+    const ts = asTimestampIso(val.time) ?? asTimestampIso(val.created_at);
+    const locator = `line-${line.lineNumber}`;
+
+    if (agentId && agentId !== "main") {
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = `kimi_non_main_agent:${agentId}`;
+      rawRec.dispositionDetail = `Kimi 子代理 (${agentId}) 事件，过滤仅保留 main`;
+      continue;
+    }
+
+    if (type === "profile.bind") {
+      modelId = modelId ?? asString(val.modelAlias);
+      const env = isRecord(val.environmentDisclosure) ? val.environmentDisclosure : null;
+      cwd = cwd ?? asString(env?.cwd);
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "kimi_profile_bind";
+      rawRec.dispositionDetail = "Kimi 会话模型与工作目录绑定元数据";
+      continue;
+    }
+
+    if (type === "turn.prompt") {
+      const promptText = extractKimiPartsText(val.input);
+      if (!promptText) {
+        rawRec.dispositionReason = "kimi_empty_turn_prompt";
+        continue;
+      }
+      const key = normalizePromptForDedup(promptText);
+      seenTurnPrompts.set(key, (seenTurnPrompts.get(key) ?? 0) + 1);
+
+      const unwrapped = splitKanbanWorkspacePreamble(promptText);
+      if (unwrapped.preamble) {
+        draftItems.push({
+          kind: "system_event",
+          timestampIso: ts,
+          systemKind: "kanban_workspace_preamble",
+          summary: "Kanban Task Workspace 工作区注入指引（已与真实 # Task 正文拆分）",
+          text: unwrapped.preamble,
+          dispositionReason: "kanban_workspace_preamble_unwrapped",
+          isDuplicateEnvelope: false,
+          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#preamble`),
+          rawLineNumbers: [line.lineNumber],
+        });
+      }
+
+      draftItems.push({
+        kind: "user_prompt",
+        timestampIso: ts,
+        text: unwrapped.taskBody,
+        rawTextBeforeUnwrap: unwrapped.preamble ? promptText : undefined,
+        promptSource: "kimi_turn_prompt",
+        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+        rawLineNumbers: [line.lineNumber],
+      });
+      continue;
+    }
+
+    if (type === "context.append_message") {
+      const msg = isRecord(val.message) ? val.message : null;
+      const role = asString(msg?.role);
+      const text = extractKimiPartsText(msg?.content);
+      const origin = isRecord(msg?.origin) ? msg.origin : null;
+      const originKind = asString(origin?.kind);
+
+      if (role === "user") {
+        const key = normalizePromptForDedup(text);
+        const quota = seenTurnPrompts.get(key) ?? 0;
+        if (quota > 0) {
+          seenTurnPrompts.set(key, quota - 1);
+          rawRec.disposition = "removed_duplicate_envelope";
+          rawRec.dispositionReason = "kimi_duplicate_user_append_message";
+          rawRec.dispositionDetail = "与 turn.prompt 重复的 context.append_message 用户回显";
+          draftItems.push({
+            kind: "system_event",
+            timestampIso: ts,
+            systemKind: "duplicate_envelope",
+            summary: "与 turn.prompt 重复的 context.append_message",
+            text: text.slice(0, 300),
+            dispositionReason: "kimi_duplicate_user_append_message",
+            isDuplicateEnvelope: true,
+            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            rawLineNumbers: [line.lineNumber],
+          });
+          continue;
+        }
+
+        if (
+          (originKind && originKind !== "human" && originKind !== "user") ||
+          !isRealUserPrompt(text)
+        ) {
+          rawRec.disposition = "removed_noise_or_meta";
+          rawRec.dispositionReason = "kimi_system_reminder_append_message";
+          rawRec.dispositionDetail = `Kimi 注入的提醒或非人类消息 (origin=${originKind ?? "system"})`;
+          draftItems.push({
+            kind: "system_event",
+            timestampIso: ts,
+            systemKind: originKind ?? "system_reminder",
+            summary: text.replace(/\s+/g, " ").slice(0, 96),
+            text,
+            dispositionReason: "kimi_system_reminder_append_message",
+            isDuplicateEnvelope: false,
+            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            rawLineNumbers: [line.lineNumber],
+          });
+          continue;
+        }
+
+        draftItems.push({
+          kind: "user_prompt",
+          timestampIso: ts,
+          text,
+          promptSource: "kimi_context_append_message",
+          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          rawLineNumbers: [line.lineNumber],
+        });
+        continue;
+      }
+
+      if (role === "assistant" && text) {
+        draftItems.push({
+          kind: "assistant_message",
+          timestampIso: ts,
+          text,
+          nativePhase: null,
+          accompaniedToolNames: [],
+          precedesDecisionTool: false,
+          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          rawLineNumbers: [line.lineNumber],
+        });
+        continue;
+      }
+
+      rawRec.dispositionReason = `kimi_append_message:${role ?? "unknown"}`;
+      continue;
+    }
+
+    if (type === "context.append_loop_event") {
+      const ev = isRecord(val.event) ? val.event : null;
+      if (!ev) {
+        continue;
+      }
+      const evType = asString(ev.type);
+      const stepKey =
+        asString(ev.stepUuid) ??
+        `${asString(ev.turnId) ?? "0"}:${typeof ev.step === "number" ? ev.step : 0}`;
+
+      if (evType === "content.part") {
+        const part = isRecord(ev.part) ? ev.part : null;
+        const partType = asString(part?.type);
+        const buf = getOrCreateStep(stepKey, ts);
+        if (partType === "think") {
+          const thinkText = asString(part?.think) ?? asString(part?.text) ?? "";
+          if (thinkText) {
+            buf.thinkChunks.push(thinkText);
+            buf.thinkLines.push(line.lineNumber);
+          }
+        } else if (partType === "text") {
+          const txt = asString(part?.text) ?? "";
+          if (txt) {
+            buf.textChunks.push(txt);
+            buf.textLines.push(line.lineNumber);
+          }
+        }
+        continue;
+      }
+
+      if (evType === "tool.call") {
+        const callId = asString(ev.toolCallId) ?? locator;
+        const toolName = asString(ev.name) ?? "unknown_tool";
+        const args = ev.args ?? ev.arguments ?? {};
+        const buf = getOrCreateStep(stepKey, ts);
+        buf.toolNames.push(toolName);
+
+        const step: AdapterDraftToolStep = {
+          kind: "tool_step",
+          timestampIso: ts,
+          toolCallId: callId,
+          toolName,
+          toolKind: classifyToolKind(toolName),
+          targetSummary: summarizeToolTarget(toolName, args),
+          touchedFiles: extractTouchedFilesFromArgs(args),
+          inputText: stringifyCompact(args, 24000),
+          outputText: "",
+          hasError: false,
+          resultLineNumber: null,
+          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+          rawLineNumbers: [line.lineNumber],
+        };
+        toolStepByCallId.set(callId, step);
+        draftItems.push(step);
+        continue;
+      }
+
+      if (evType === "tool.result") {
+        const callId = asString(ev.toolCallId) ?? locator;
+        const resultObj = isRecord(ev.result) ? ev.result : null;
+        const outputText = resultObj
+          ? (asString(resultObj.output) ?? stringifyCompact(resultObj, 24000))
+          : stringifyCompact(ev.result, 24000);
+        const isError =
+          resultObj?.isError === true ||
+          resultObj?.is_error === true ||
+          (typeof resultObj?.exitCode === "number" && resultObj.exitCode !== 0);
+
+        const existing = toolStepByCallId.get(callId);
+        if (existing) {
+          existing.outputText = outputText;
+          existing.hasError = isError;
+          existing.resultLineNumber = line.lineNumber;
+          existing.rawLineNumbers.push(line.lineNumber);
+          existing.sourceSpan = spanFromLines(parsedLines, existing.rawLineNumbers, callId);
+        } else {
+          draftItems.push({
+            kind: "tool_step",
+            timestampIso: ts,
+            toolCallId: callId,
+            toolName: "kimi_tool",
+            toolKind: "other",
+            targetSummary: callId,
+            touchedFiles: [],
+            inputText: "",
+            outputText,
+            hasError: isError,
+            resultLineNumber: line.lineNumber,
+            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+            rawLineNumbers: [line.lineNumber],
+          });
+        }
+        continue;
+      }
+
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = `kimi_loop_lifecycle:${evType ?? "unknown"}`;
+      rawRec.dispositionDetail = `Kimi 循环边界元数据 (${evType ?? "unknown"})`;
+      continue;
+    }
+
+    rawRec.disposition = "removed_noise_or_meta";
+    rawRec.dispositionReason = `kimi_metadata:${type}`;
+    rawRec.dispositionDetail = `Kimi 会话/用量元数据 (${type})`;
+  }
+
+  // 将每个 step 聚合的 think / text 吐出为规范化草稿
+  for (const key of stepOrder) {
+    const buf = stepBuffers.get(key)!;
+    if (buf.thinkChunks.length > 0) {
+      const thinkText = buf.thinkChunks.join("").trim();
+      if (thinkText) {
+        draftItems.push({
+          kind: "reasoning_block",
+          timestampIso: buf.timestampIso,
+          summary: summarizeReasoningText(thinkText),
+          text: thinkText,
+          sourceSpan: spanFromLines(parsedLines, buf.thinkLines, `${key}#think`),
+          rawLineNumbers: [...buf.thinkLines],
+        });
+      }
+    }
+    if (buf.textChunks.length > 0) {
+      const text = buf.textChunks.join("").trim();
+      if (text) {
+        draftItems.push({
+          kind: "assistant_message",
+          timestampIso: buf.timestampIso,
+          text,
+          nativePhase: null,
+          accompaniedToolNames: [...buf.toolNames],
+          precedesDecisionTool: buf.toolNames.some((n) => isDecisionToolName(n)),
+          sourceSpan: spanFromLines(parsedLines, buf.textLines, `${key}#text`),
+          rawLineNumbers: [...buf.textLines],
+        });
+      }
+    }
+  }
+
+  draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);
+
+  return {
+    harness: "kimi",
+    sessionId,
+    cwd,
+    gitBranch: null,
+    modelId,
+    sourceFile,
+    knownStructuralGaps: [
+      "Kimi Code wire.jsonl 当前样本以只读评审/执行循环为主，未观察到结构化问答或计划审批专用事件",
+    ],
+    rawLines,
+    draftItems,
+  };
+}

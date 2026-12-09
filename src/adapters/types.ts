@@ -1,0 +1,149 @@
+/**
+ * 多 Harness 适配器内部共享类型（零 node:* 依赖）。
+ */
+
+import type {
+  HarnessKind,
+  PlanLifecycleStage,
+  RawJsonlLineRecord,
+  RawRecordDisposition,
+  SourceSpan,
+  StructuredDecisionQuestion,
+  StructuredDecisionResolutionState,
+  ToolKind,
+} from "../core/schema.ts";
+
+export interface ParsedJsonlLine {
+  lineNumber: number;
+  byteOffset: number;
+  byteLength: number;
+  rawLine: string;
+  parseError: boolean;
+  value: Record<string, unknown> | null;
+}
+
+export interface AdapterDraftUserPrompt {
+  kind: "user_prompt";
+  timestampIso: string | null;
+  text: string;
+  rawTextBeforeUnwrap?: string;
+  promptSource: string | null;
+  forceProgrammatic?: boolean;
+  forceProgrammaticReason?: string;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftStructuredDecision {
+  kind: "structured_user_decision";
+  timestampIso: string | null;
+  decisionToolName: string;
+  toolCallId: string | null;
+  questions: StructuredDecisionQuestion[];
+  resolutionState: StructuredDecisionResolutionState;
+  followupPromptExcerpt: string | null;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftPlanLifecycle {
+  kind: "plan_lifecycle_event";
+  timestampIso: string | null;
+  stage: PlanLifecycleStage;
+  toolCallId: string | null;
+  planText: string | null;
+  planFilePath: string | null;
+  approvalEvidence: string | null;
+  followupInstructionText: string | null;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftToolRejection {
+  kind: "tool_rejection_event";
+  timestampIso: string | null;
+  toolCallId: string | null;
+  toolName: string;
+  toolInputSummary: string | null;
+  rejectionText: string;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftAssistantMessage {
+  kind: "assistant_message";
+  timestampIso: string | null;
+  text: string;
+  nativePhase: string | null;
+  accompaniedToolNames: string[];
+  precedesDecisionTool: boolean;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftToolStep {
+  kind: "tool_step";
+  timestampIso: string | null;
+  toolCallId: string | null;
+  toolName: string;
+  toolKind: ToolKind;
+  targetSummary: string;
+  touchedFiles: string[];
+  inputText: string;
+  outputText: string;
+  hasError: boolean;
+  resultLineNumber: number | null;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftReasoningBlock {
+  kind: "reasoning_block";
+  timestampIso: string | null;
+  summary: string;
+  text: string;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export interface AdapterDraftSystemEvent {
+  kind: "system_event";
+  timestampIso: string | null;
+  systemKind: string;
+  summary: string;
+  text: string;
+  dispositionReason: string;
+  isDuplicateEnvelope: boolean;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
+export type AdapterDraftItem =
+  | AdapterDraftUserPrompt
+  | AdapterDraftStructuredDecision
+  | AdapterDraftPlanLifecycle
+  | AdapterDraftToolRejection
+  | AdapterDraftAssistantMessage
+  | AdapterDraftToolStep
+  | AdapterDraftReasoningBlock
+  | AdapterDraftSystemEvent;
+
+export interface AdapterLineHint {
+  recordType: string;
+  timestampIso: string | null;
+  defaultDisposition?: RawRecordDisposition;
+  defaultReason?: string;
+  defaultDetail?: string;
+}
+
+export interface AdapterParseOutput {
+  harness: HarnessKind;
+  sessionId: string | null;
+  cwd: string | null;
+  gitBranch: string | null;
+  modelId: string | null;
+  sourceFile: string;
+  knownStructuralGaps: string[];
+  rawLines: RawJsonlLineRecord[];
+  draftItems: AdapterDraftItem[];
+}
