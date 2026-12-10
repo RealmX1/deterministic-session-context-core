@@ -12,7 +12,12 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { parseTranscriptWithAdapter } from "../adapters/detect-harness.ts";
+import { fileURLToPath } from "node:url";
+import {
+  VALID_HARNESS_KINDS,
+  isValidHarnessKind,
+  parseTranscriptWithAdapter,
+} from "../adapters/detect-harness.ts";
 import {
   inspectProgressiveContextBundle,
   materializeProgressiveContextBundle,
@@ -218,6 +223,11 @@ export function discoverLocalHarnessSessions(options?: {
       } else if (harness === "kimi") {
         const m = /session_([^/]+)\//.exec(item.filePath);
         if (m) sessionIdHint = m[1]!;
+      } else if (harness === "codex") {
+        const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(
+          sessionIdHint,
+        );
+        if (m) sessionIdHint = m[1]!;
       }
 
       const kanbanInfo =
@@ -241,17 +251,81 @@ export function discoverLocalHarnessSessions(options?: {
   return results;
 }
 
-function parseBoolFlag(value: string | undefined, fallback: boolean): boolean {
-  if (value === undefined) return fallback;
+const STRICT_VALUE_FLAGS = new Set<string>([
+  "input",
+  "harness",
+  "projection",
+  "out",
+  "out-dir",
+  "bundle-dir",
+  "level",
+  "group",
+  "item",
+  "offset",
+  "limit",
+  "search",
+  "limit-per-harness",
+  "max-total-bytes",
+]);
+
+// 布尔开关支持裸写法（--redact）、空格赋值（--redact false）与等号赋值（--redact=false）
+const BOOL_FLAGS = new Set<string>([
+  "keep-substantive-in-level0",
+  "hide-programmatic",
+  "drop-pure-ack",
+  "redact",
+  "help",
+]);
+
+const VALID_PROJECTIONS = new Set<string>(["condensed", "intent", "trace", "markdown"]);
+const VALID_INSPECT_LEVELS = new Set<string>(["condensed", "intent"]);
+
+function parseStrictBoolFlag(
+  value: string | undefined,
+  flagName: string,
+  fallback: boolean,
+): { ok: true; value: boolean } | { ok: false; error: string } {
+  if (value === undefined) {
+    return { ok: true, value: fallback };
+  }
   const v = value.toLowerCase();
-  if (v === "true" || v === "1" || v === "yes") return true;
-  if (v === "false" || v === "0" || v === "no") return false;
-  return fallback;
+  if (v === "true" || v === "1" || v === "yes") {
+    return { ok: true, value: true };
+  }
+  if (v === "false" || v === "0" || v === "no") {
+    return { ok: true, value: false };
+  }
+  return {
+    ok: false,
+    error: `错误：--${flagName} 仅接受 true|false（收到 "${value}"）`,
+  };
+}
+
+function parseStrictNonNegativeInt(
+  raw: string,
+  flagName: string,
+  allowZero: boolean,
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (!/^\d+$/.test(raw.trim())) {
+    return {
+      ok: false,
+      error: `错误：--${flagName} 必须为${allowZero ? "非负整数" : "正整数"}（收到 "${raw}"）`,
+    };
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || (!allowZero && parsed <= 0)) {
+    return {
+      ok: false,
+      error: `错误：--${flagName} 必须为${allowZero ? "非负整数" : "正整数"}（收到 "${raw}"）`,
+    };
+  }
+  return { ok: true, value: parsed };
 }
 
 function parseArgs(argv: readonly string[]): {
   command: string | null;
   flags: Record<string, string>;
+  error: string | null;
 } {
   const command = argv[0] && !argv[0].startsWith("-") ? argv[0] : null;
   const flags: Record<string, string> = {};
@@ -260,7 +334,34 @@ function parseArgs(argv: readonly string[]): {
     if (!token.startsWith("--")) {
       continue;
     }
-    const key = token.slice(2);
+    const body = token.slice(2);
+    const eqIdx = body.indexOf("=");
+    if (eqIdx >= 0) {
+      const key = body.slice(0, eqIdx);
+      const val = body.slice(eqIdx + 1);
+      flags[key] = val;
+      continue;
+    }
+    const key = body;
+    if (STRICT_VALUE_FLAGS.has(key)) {
+      const next = argv[i + 1];
+      if (next === undefined) {
+        return { command, flags, error: `错误：参数 --${key} 缺少取值` };
+      }
+      flags[key] = next;
+      i += 1;
+      continue;
+    }
+    if (BOOL_FLAGS.has(key)) {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        flags[key] = next;
+        i += 1;
+      } else {
+        flags[key] = "true";
+      }
+      continue;
+    }
     const next = argv[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       flags[key] = next;
@@ -269,7 +370,7 @@ function parseArgs(argv: readonly string[]): {
       flags[key] = "true";
     }
   }
-  return { command, flags };
+  return { command, flags, error: null };
 }
 
 function printUsage(): void {
@@ -284,7 +385,8 @@ function printUsage(): void {
     "          [--redact true|false] [--out <file>]",
     "",
     "  materialize-bundle --input <jsonl> --out-dir <dir> [--harness auto|...]",
-    "                     [--keep-substantive-in-level0 true|false]",
+    "                     [--keep-substantive-in-level0 true|false] [--max-total-bytes N]",
+    "                     （强制启用 secrets 脱敏）",
     "",
     "  inspect-bundle --bundle-dir <dir>",
     "                 (--level condensed|intent | --group <ag-id> | --item <item-id> [--offset N --limit M] | --search <query>)",
@@ -294,148 +396,295 @@ function printUsage(): void {
   process.stdout.write(text + "\n");
 }
 
+function validateHarnessFlag(raw: string | undefined): {
+  ok: true;
+  value: HarnessKind | "auto";
+} | { ok: false; error: string } {
+  const val = raw ?? "auto";
+  if (val === "auto" || isValidHarnessKind(val)) {
+    return { ok: true, value: val };
+  }
+  return {
+    ok: false,
+    error: `错误：不支持的 --harness "${val}"（允许值：auto, ${VALID_HARNESS_KINDS.join(", ")}）`,
+  };
+}
+
 export function runCli(argv: readonly string[]): number {
-  const { command, flags } = parseArgs(argv);
+  const { command, flags, error: parseErr } = parseArgs(argv);
+  if (parseErr) {
+    process.stderr.write(`${parseErr}\n`);
+    return 2;
+  }
   if (!command || command === "help" || flags.help === "true") {
     printUsage();
     return 0;
   }
 
-  if (command === "discover-local-sessions") {
-    const limit = flags["limit-per-harness"]
-      ? Number.parseInt(flags["limit-per-harness"], 10)
-      : 10;
-    const sessions = discoverLocalHarnessSessions({
-      limitPerHarness: Number.isFinite(limit) && limit > 0 ? limit : 10,
-    });
-    process.stdout.write(JSON.stringify({ count: sessions.length, sessions }, null, 2) + "\n");
-    return 0;
-  }
-
-  if (command === "extract") {
-    const inputPath = flags.input;
-    if (!inputPath) {
-      process.stderr.write("错误：extract 必须提供 --input <jsonl>\n");
-      return 2;
-    }
-    const raw = fs.readFileSync(inputPath, "utf8");
-    const harness = (flags.harness ?? "auto") as HarnessKind | "auto";
-    const projection = flags.projection ?? "condensed";
-    const options: ProjectionOptions = {
-      keepSubstantiveMidTurnInLevel0: parseBoolFlag(flags["keep-substantive-in-level0"], true),
-      hideProgrammaticInjectionsInCondensed: parseBoolFlag(flags["hide-programmatic"], true),
-      dropPureAcknowledgementsInCondensed: parseBoolFlag(flags["drop-pure-ack"], false),
-      redactSecrets: parseBoolFlag(flags.redact, true),
-    };
-
-    const parsed = parseTranscriptWithAdapter(raw, harness, inputPath);
-    const trace = buildSessionExtractionTrace(parsed, options);
-
-    let outputText: string;
-    if (projection === "markdown") {
-      outputText = trace.condensed.renderedMarkdown;
-    } else if (projection === "intent") {
-      outputText = JSON.stringify(trace.strictIntent, null, 2) + "\n";
-    } else if (projection === "trace") {
-      outputText = JSON.stringify(trace, null, 2) + "\n";
-    } else {
-      outputText =
-        JSON.stringify(
-          {
-            metadata: trace.metadata,
-            stats: trace.condensed.stats,
-            condensedMarkdown: trace.condensed.renderedMarkdown,
-            activityGroups: trace.condensed.activityGroups,
-            strictIntentSummary: trace.strictIntent.handoverIntentSummary,
-          },
-          null,
-          2,
-        ) + "\n";
+  try {
+    if (command === "discover-local-sessions") {
+      let limit = 10;
+      if (flags["limit-per-harness"] !== undefined) {
+        const parsedLimit = parseStrictNonNegativeInt(
+          flags["limit-per-harness"],
+          "limit-per-harness",
+          false,
+        );
+        if (!parsedLimit.ok) {
+          process.stderr.write(`${parsedLimit.error}\n`);
+          return 2;
+        }
+        limit = parsedLimit.value;
+      }
+      const sessions = discoverLocalHarnessSessions({ limitPerHarness: limit });
+      process.stdout.write(JSON.stringify({ count: sessions.length, sessions }, null, 2) + "\n");
+      return 0;
     }
 
-    if (flags.out) {
-      fs.mkdirSync(path.dirname(path.resolve(flags.out)), { recursive: true });
-      fs.writeFileSync(flags.out, outputText, "utf8");
-    } else {
-      process.stdout.write(outputText);
-    }
-    return 0;
-  }
+    if (command === "extract") {
+      const inputPath = flags.input;
+      if (!inputPath) {
+        process.stderr.write("错误：extract 必须提供 --input <jsonl>\n");
+        return 2;
+      }
+      const harnessRes = validateHarnessFlag(flags.harness);
+      if (!harnessRes.ok) {
+        process.stderr.write(`${harnessRes.error}\n`);
+        return 2;
+      }
+      const projection = flags.projection ?? "condensed";
+      if (!VALID_PROJECTIONS.has(projection)) {
+        process.stderr.write(
+          `错误：不支持的 --projection "${projection}"（允许值：condensed, intent, trace, markdown）\n`,
+        );
+        return 2;
+      }
+      const keepSub = parseStrictBoolFlag(
+        flags["keep-substantive-in-level0"],
+        "keep-substantive-in-level0",
+        true,
+      );
+      if (!keepSub.ok) {
+        process.stderr.write(`${keepSub.error}\n`);
+        return 2;
+      }
+      const hideProg = parseStrictBoolFlag(flags["hide-programmatic"], "hide-programmatic", true);
+      if (!hideProg.ok) {
+        process.stderr.write(`${hideProg.error}\n`);
+        return 2;
+      }
+      const dropAck = parseStrictBoolFlag(flags["drop-pure-ack"], "drop-pure-ack", false);
+      if (!dropAck.ok) {
+        process.stderr.write(`${dropAck.error}\n`);
+        return 2;
+      }
+      const redact = parseStrictBoolFlag(flags.redact, "redact", true);
+      if (!redact.ok) {
+        process.stderr.write(`${redact.error}\n`);
+        return 2;
+      }
 
-  if (command === "materialize-bundle") {
-    const inputPath = flags.input;
-    const outDir = flags["out-dir"];
-    if (!inputPath || !outDir) {
-      process.stderr.write("错误：materialize-bundle 必须提供 --input <jsonl> 与 --out-dir <dir>\n");
-      return 2;
-    }
-    const raw = fs.readFileSync(inputPath, "utf8");
-    const harness = (flags.harness ?? "auto") as HarnessKind | "auto";
-    const options: ProjectionOptions = {
-      keepSubstantiveMidTurnInLevel0: parseBoolFlag(flags["keep-substantive-in-level0"], true),
-      hideProgrammaticInjectionsInCondensed: parseBoolFlag(flags["hide-programmatic"], true),
-      dropPureAcknowledgementsInCondensed: parseBoolFlag(flags["drop-pure-ack"], false),
-      redactSecrets: parseBoolFlag(flags.redact, true),
-    };
-    const parsed = parseTranscriptWithAdapter(raw, harness, inputPath);
-    const trace = buildSessionExtractionTrace(parsed, options);
-    const manifest = materializeProgressiveContextBundle(trace, outDir);
-    process.stdout.write(JSON.stringify(manifest, null, 2) + "\n");
-    return 0;
-  }
+      const raw = fs.readFileSync(inputPath, "utf8");
+      const options: ProjectionOptions = {
+        keepSubstantiveMidTurnInLevel0: keepSub.value,
+        hideProgrammaticInjectionsInCondensed: hideProg.value,
+        dropPureAcknowledgementsInCondensed: dropAck.value,
+        redactSecrets: redact.value,
+      };
 
-  if (command === "inspect-bundle") {
-    const bundleDir = flags["bundle-dir"];
-    if (!bundleDir) {
-      process.stderr.write("错误：inspect-bundle 必须提供 --bundle-dir <dir>\n");
-      return 2;
+      const parsed = parseTranscriptWithAdapter(raw, harnessRes.value, inputPath);
+      const trace = buildSessionExtractionTrace(parsed, options);
+
+      let outputText: string;
+      if (projection === "markdown") {
+        outputText = trace.condensed.renderedMarkdown;
+      } else if (projection === "intent") {
+        outputText = JSON.stringify(trace.strictIntent, null, 2) + "\n";
+      } else if (projection === "trace") {
+        outputText = JSON.stringify(trace, null, 2) + "\n";
+      } else {
+        outputText =
+          JSON.stringify(
+            {
+              metadata: trace.metadata,
+              stats: trace.condensed.stats,
+              condensedMarkdown: trace.condensed.renderedMarkdown,
+              activityGroups: trace.condensed.activityGroups,
+              strictIntentSummary: trace.strictIntent.handoverIntentSummary,
+            },
+            null,
+            2,
+          ) + "\n";
+      }
+
+      if (flags.out) {
+        fs.mkdirSync(path.dirname(path.resolve(flags.out)), { recursive: true });
+        fs.writeFileSync(flags.out, outputText, "utf8");
+      } else {
+        process.stdout.write(outputText);
+      }
+      return 0;
     }
-    let result;
-    if (flags.group) {
-      result = inspectProgressiveContextBundle(bundleDir, {
-        mode: "group",
-        groupId: flags.group,
+
+    if (command === "materialize-bundle") {
+      const inputPath = flags.input;
+      const outDir = flags["out-dir"];
+      if (!inputPath || !outDir) {
+        process.stderr.write("错误：materialize-bundle 必须提供 --input <jsonl> 与 --out-dir <dir>\n");
+        return 2;
+      }
+      const harnessRes = validateHarnessFlag(flags.harness);
+      if (!harnessRes.ok) {
+        process.stderr.write(`${harnessRes.error}\n`);
+        return 2;
+      }
+      const keepSub = parseStrictBoolFlag(
+        flags["keep-substantive-in-level0"],
+        "keep-substantive-in-level0",
+        true,
+      );
+      if (!keepSub.ok) {
+        process.stderr.write(`${keepSub.error}\n`);
+        return 2;
+      }
+      const hideProg = parseStrictBoolFlag(flags["hide-programmatic"], "hide-programmatic", true);
+      if (!hideProg.ok) {
+        process.stderr.write(`${hideProg.error}\n`);
+        return 2;
+      }
+      const dropAck = parseStrictBoolFlag(flags["drop-pure-ack"], "drop-pure-ack", false);
+      if (!dropAck.ok) {
+        process.stderr.write(`${dropAck.error}\n`);
+        return 2;
+      }
+      const redact = parseStrictBoolFlag(flags.redact, "redact", true);
+      if (!redact.ok) {
+        process.stderr.write(`${redact.error}\n`);
+        return 2;
+      }
+      if (!redact.value) {
+        process.stderr.write("错误：materialize-bundle 强制要求 secrets 脱敏（禁止 --redact false）\n");
+        return 2;
+      }
+      let maxTotalBytes: number | undefined;
+      if (flags["max-total-bytes"] !== undefined) {
+        const parsedMax = parseStrictNonNegativeInt(
+          flags["max-total-bytes"],
+          "max-total-bytes",
+          false,
+        );
+        if (!parsedMax.ok) {
+          process.stderr.write(`${parsedMax.error}\n`);
+          return 2;
+        }
+        maxTotalBytes = parsedMax.value;
+      }
+
+      const raw = fs.readFileSync(inputPath, "utf8");
+      const options: ProjectionOptions = {
+        keepSubstantiveMidTurnInLevel0: keepSub.value,
+        hideProgrammaticInjectionsInCondensed: hideProg.value,
+        dropPureAcknowledgementsInCondensed: dropAck.value,
+        redactSecrets: true,
+      };
+      const parsed = parseTranscriptWithAdapter(raw, harnessRes.value, inputPath);
+      const trace = buildSessionExtractionTrace(parsed, options);
+      const manifest = materializeProgressiveContextBundle(trace, outDir, {
+        maxTotalBytes,
       });
-    } else if (flags.item) {
-      const offsetLines = flags.offset ? Number.parseInt(flags.offset, 10) : undefined;
-      const limitLines = flags.limit ? Number.parseInt(flags.limit, 10) : undefined;
-      result = inspectProgressiveContextBundle(bundleDir, {
-        mode: "item",
-        itemId: flags.item,
-        offsetLines,
-        limitLines,
-      });
-    } else if (flags.search) {
-      result = inspectProgressiveContextBundle(bundleDir, {
-        mode: "search",
-        query: flags.search,
-      });
-    } else {
-      const lvl = flags.level === "intent" ? "intent" : "condensed";
-      result = inspectProgressiveContextBundle(bundleDir, { mode: lvl });
+      process.stdout.write(JSON.stringify(manifest, null, 2) + "\n");
+      return 0;
     }
 
-    if (!result.ok) {
-      process.stderr.write(`错误：${result.error ?? "inspect failed"}\n`);
-      return 1;
+    if (command === "inspect-bundle") {
+      const bundleDir = flags["bundle-dir"];
+      if (!bundleDir) {
+        process.stderr.write("错误：inspect-bundle 必须提供 --bundle-dir <dir>\n");
+        return 2;
+      }
+      let result;
+      if (flags.group !== undefined) {
+        result = inspectProgressiveContextBundle(bundleDir, {
+          mode: "group",
+          groupId: flags.group,
+        });
+      } else if (flags.item !== undefined) {
+        let offsetLines: number | undefined;
+        let limitLines: number | undefined;
+        if (flags.offset !== undefined) {
+          const parsedOff = parseStrictNonNegativeInt(flags.offset, "offset", true);
+          if (!parsedOff.ok) {
+            process.stderr.write(`${parsedOff.error}\n`);
+            return 2;
+          }
+          offsetLines = parsedOff.value;
+        }
+        if (flags.limit !== undefined) {
+          const parsedLim = parseStrictNonNegativeInt(flags.limit, "limit", false);
+          if (!parsedLim.ok) {
+            process.stderr.write(`${parsedLim.error}\n`);
+            return 2;
+          }
+          limitLines = parsedLim.value;
+        }
+        result = inspectProgressiveContextBundle(bundleDir, {
+          mode: "item",
+          itemId: flags.item,
+          offsetLines,
+          limitLines,
+        });
+      } else if (flags.search !== undefined) {
+        result = inspectProgressiveContextBundle(bundleDir, {
+          mode: "search",
+          query: flags.search,
+        });
+      } else {
+        const lvl = flags.level ?? "condensed";
+        if (!VALID_INSPECT_LEVELS.has(lvl)) {
+          process.stderr.write(
+            `错误：不支持的 --level "${lvl}"（允许值：condensed, intent）\n`,
+          );
+          return 2;
+        }
+        result = inspectProgressiveContextBundle(bundleDir, {
+          mode: lvl as "condensed" | "intent",
+        });
+      }
+
+      if (!result.ok) {
+        process.stderr.write(`错误：${result.error ?? "inspect failed"}\n`);
+        return 1;
+      }
+      if (result.matches) {
+        process.stdout.write(JSON.stringify(result.matches, null, 2) + "\n");
+      } else {
+        process.stdout.write((result.content ?? "") + "\n");
+      }
+      return 0;
     }
-    if (result.matches) {
-      process.stdout.write(JSON.stringify(result.matches, null, 2) + "\n");
-    } else {
-      process.stdout.write((result.content ?? "") + "\n");
-    }
-    return 0;
+
+    process.stderr.write(`未知子命令：${command}\n`);
+    printUsage();
+    return 2;
+  } catch (err) {
+    process.stderr.write(`执行失败：${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
   }
-
-  process.stderr.write(`未知子命令：${command}\n`);
-  printUsage();
-  return 2;
 }
 
-const isMainModule =
-  typeof process.argv[1] === "string" &&
-  (process.argv[1].endsWith("/cli/index.ts") || process.argv[1].endsWith("/cli/index.js"));
+function isInvokedAsMainModule(): boolean {
+  if (typeof process.argv[1] !== "string" || !process.argv[1]) {
+    return false;
+  }
+  try {
+    const invokedRealPath = fs.realpathSync(process.argv[1]);
+    const selfRealPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    return invokedRealPath === selfRealPath;
+  } catch {
+    return false;
+  }
+}
 
-if (isMainModule) {
+if (isInvokedAsMainModule()) {
   process.exitCode = runCli(process.argv.slice(2));
 }

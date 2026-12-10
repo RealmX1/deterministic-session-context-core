@@ -10,15 +10,18 @@
 import type {
   RawJsonlLineRecord,
   StructuredDecisionQuestion,
+  StructuredDecisionResolutionState,
 } from "../core/schema.ts";
 import {
   asString,
   asTimestampIso,
+  buildParsedLineIndex,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  matchOptionLabelsFromAnswerText,
   parseRawJsonlLines,
   spanFromLines,
   splitKanbanWorkspacePreamble,
@@ -54,29 +57,72 @@ function stripGenericTimestampsHeader(content: string): string {
   return lines.slice(idx).join("\n").trim();
 }
 
-function unwrapAntigravityUserInput(rawContent: string): {
+const USER_REQUEST_OPEN_TAG = "<USER_REQUEST>";
+const USER_REQUEST_CLOSE_TAG = "</USER_REQUEST>";
+const LEADING_CONTEXT_SUMMARY_BEFORE_USER_REQUEST_RE =
+  /^<CONTEXT_SUMMARY>([\s\S]*?)<\/CONTEXT_SUMMARY>(?:\r?\n)?(?=<USER_REQUEST>)/u;
+const TRAILING_ANTIGRAVITY_SYSTEM_TAGS = [
+  "ADDITIONAL_METADATA",
+  "USER_SETTINGS_CHANGE",
+] as const;
+
+function stripTrailingAntigravitySystemBlocks(text: string): string {
+  let current = text;
+  while (true) {
+    const trimmedEnd = current.trimEnd();
+    let stripped = false;
+    for (const tag of TRAILING_ANTIGRAVITY_SYSTEM_TAGS) {
+      const closeTag = `</${tag}>`;
+      const openTag = `<${tag}>`;
+      if (!trimmedEnd.endsWith(closeTag)) {
+        continue;
+      }
+      const openIndex = trimmedEnd.lastIndexOf(openTag, trimmedEnd.length - closeTag.length);
+      if (openIndex < 0) {
+        continue;
+      }
+      current = trimmedEnd.slice(0, openIndex).replace(/\r?\n$/u, "");
+      stripped = true;
+      break;
+    }
+    if (!stripped) {
+      return current;
+    }
+  }
+}
+
+/**
+ * 对齐 cline-kanban/antigravity-native-transcript.ts：
+ * 仅锚定开头紧邻 <USER_REQUEST> 的 <CONTEXT_SUMMARY>，从尾部反向剥离系统附注与最外层 </USER_REQUEST>，
+ * 避免正文自身提及 </USER_REQUEST> 或 <ADDITIONAL_METADATA> 时提前截断。
+ */
+export function unwrapAntigravityUserInput(rawContent: string): {
   contextSummary: string | null;
   userRequestBody: string;
 } {
   let contextSummary: string | null = null;
-  const summaryMatch = /<CONTEXT_SUMMARY>([\s\S]*?)<\/CONTEXT_SUMMARY>/.exec(rawContent);
+  let working = rawContent;
+
+  const summaryMatch = LEADING_CONTEXT_SUMMARY_BEFORE_USER_REQUEST_RE.exec(rawContent);
   if (summaryMatch) {
     contextSummary = summaryMatch[1]!.trim();
+    working = rawContent.slice(summaryMatch[0].length);
   }
 
-  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(rawContent);
-  if (reqMatch) {
-    return {
-      contextSummary,
-      userRequestBody: reqMatch[1]!.trim(),
-    };
+  if (working.startsWith(USER_REQUEST_OPEN_TAG)) {
+    const afterOpenTag = working.slice(USER_REQUEST_OPEN_TAG.length).replace(/^\r?\n/u, "");
+    const strippedTrailing = stripTrailingAntigravitySystemBlocks(afterOpenTag).trimEnd();
+    if (strippedTrailing.endsWith(USER_REQUEST_CLOSE_TAG)) {
+      const inner = strippedTrailing
+        .slice(0, strippedTrailing.length - USER_REQUEST_CLOSE_TAG.length)
+        .replace(/\r?\n$/u, "");
+      return { contextSummary, userRequestBody: inner.trim() };
+    }
+    // 超长提示词截断导致缺失闭合 </USER_REQUEST> 时保留完整剩余正文
+    return { contextSummary, userRequestBody: afterOpenTag.trim() };
   }
 
-  // 无显式 <USER_REQUEST> 时剥离尾部元数据块
-  const cleaned = rawContent
-    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, "")
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
-    .trim();
+  const cleaned = stripTrailingAntigravitySystemBlocks(working).trim();
   return { contextSummary, userRequestBody: cleaned };
 }
 
@@ -127,7 +173,7 @@ function parseAntigravityQuestions(args: unknown): StructuredDecisionQuestion[] 
 function applyAntigravityGenericAnswers(
   questions: StructuredDecisionQuestion[],
   genericBody: string,
-): void {
+): boolean {
   const answerByIndex = new Map<number, string>();
   const lines = genericBody.split(/\r?\n/);
   let currentIdx: number | null = null;
@@ -152,17 +198,17 @@ function applyAntigravityGenericAnswers(
   }
   flush();
 
+  const normalizeOpt = (s: string): string => s.replace(/^\(Recommended\)\s*/i, "").trim();
+  let anyMatched = false;
+
   for (let i = 0; i < questions.length; i += 1) {
     const q = questions[i]!;
     const rawAns = answerByIndex.get(i) ?? (questions.length === 1 ? genericBody.trim() : "");
     if (!rawAns) {
       continue;
     }
+    anyMatched = true;
     q.rawAnswerText = rawAns;
-
-    // 尝试与选项精确匹配（允许匹配去掉 "(Recommended) " 前缀）
-    const normalizeOpt = (s: string): string =>
-      s.replace(/^\(Recommended\)\s*/i, "").trim();
 
     const matchedLabels: string[] = [];
     for (const opt of q.options) {
@@ -174,35 +220,41 @@ function applyAntigravityGenericAnswers(
     if (matchedLabels.length > 0) {
       q.selectedOptionLabels = matchedLabels;
     } else if (q.multiSelect) {
-      const parts = rawAns.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean);
-      const matchedParts: string[] = [];
-      const freeParts: string[] = [];
-      for (const p of parts) {
-        const hit = q.options.find(
-          (o) => o.label === p || normalizeOpt(o.label) === normalizeOpt(p),
-        );
-        if (hit) {
-          matchedParts.push(hit.label);
-        } else {
-          freeParts.push(p);
-        }
-      }
-      q.selectedOptionLabels = matchedParts;
-      if (freeParts.length > 0) {
-        q.freeTextNote = freeParts.join("\n");
+      const matched = matchOptionLabelsFromAnswerText(rawAns, q.options, true);
+      q.selectedOptionLabels = matched.selectedLabels;
+      if (matched.freeTextRemainder) {
+        q.freeTextNote = matched.freeTextRemainder;
       }
     } else {
-      // 用户选择了 Other 或直接输入自由文本，保留为高置信 freeTextNote！
+      // 用户选择了 Other 或直接输入自由文本，保留为高置信 freeTextNote
       q.freeTextNote = rawAns;
     }
   }
+  return anyMatched;
 }
+
+function isAntigravityLineHumanAdvancing(val: Record<string, unknown>): boolean {
+  const type = asString(val.type);
+  if (type === "USER_INPUT") {
+    return true;
+  }
+  if (type === "PLANNER_RESPONSE") {
+    const hasContent = Boolean((asString(val.content) ?? "").trim());
+    const hasTools = Array.isArray(val.tool_calls) && val.tool_calls.length > 0;
+    return hasContent || hasTools;
+  }
+  return false;
+}
+
+const NON_ANSWER_TOOL_OUTPUT_RE =
+  /^(?:Showing lines \d+|Applied \d+ edit|Command exited with code|Exit code:|Wrote \d+ bytes|Error:|Traceback \(most recent call last\))/m;
 
 export function parseAntigravityTranscript(
   jsonlText: string,
   sourceFile = "<memory.jsonl>",
 ): AdapterParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
+  const lineIndex = buildParsedLineIndex(parsedLines);
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
 
@@ -237,6 +289,35 @@ export function parseAntigravityTranscript(
 
   const pendingQueue: PendingAntigravityCall[] = [];
 
+  const hasLaterHumanAdvancing = (afterLineNumber: number): boolean => {
+    for (const l of parsedLines) {
+      if (l.lineNumber > afterLineNumber && l.value && isAntigravityLineHumanAdvancing(l.value)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 进入新用户轮次或下一轮规划时结算未闭环的残留调用，避免跨轮 FIFO 偏移串线
+  const flushStalePendingQueue = (): void => {
+    while (pendingQueue.length > 0) {
+      const stale = pendingQueue.shift()!;
+      if (stale.kind === "ask_question") {
+        draftItems.push({
+          kind: "structured_user_decision",
+          timestampIso: stale.timestampIso,
+          decisionToolName: "ask_question",
+          toolCallId: `line-${stale.lineNumber}#ask_question`,
+          questions: stale.questions ?? [],
+          resolutionState: "abandoned_without_recorded_tool_result",
+          followupPromptExcerpt: null,
+          sourceSpan: spanFromLines(lineIndex, [stale.lineNumber], `line-${stale.lineNumber}`),
+          rawLineNumbers: [stale.lineNumber],
+        });
+      }
+    }
+  };
+
   for (const line of parsedLines) {
     const val = line.value;
     if (!val) {
@@ -249,6 +330,7 @@ export function parseAntigravityTranscript(
     const locator = `step-${stepIndex}`;
 
     if (type === "USER_INPUT") {
+      flushStalePendingQueue();
       const content = asString(val.content) ?? "";
       const { contextSummary, userRequestBody } = unwrapAntigravityUserInput(content);
 
@@ -261,7 +343,7 @@ export function parseAntigravityTranscript(
           text: contextSummary,
           dispositionReason: "antigravity_compaction_context_summary",
           isDuplicateEnvelope: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#summary`),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#summary`),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -284,7 +366,7 @@ export function parseAntigravityTranscript(
           text: unwrapped.preamble,
           dispositionReason: "kanban_workspace_preamble_unwrapped",
           isDuplicateEnvelope: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#preamble`),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#preamble`),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -296,7 +378,7 @@ export function parseAntigravityTranscript(
           text: unwrapped.taskBody.trim(),
           rawTextBeforeUnwrap: unwrapped.preamble ? userRequestBody : undefined,
           promptSource: asString(val.source) ?? "USER_EXPLICIT",
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
       } else {
@@ -306,6 +388,7 @@ export function parseAntigravityTranscript(
     }
 
     if (type === "PLANNER_RESPONSE") {
+      flushStalePendingQueue();
       const thinking = asString(val.thinking) ?? "";
       const content = (asString(val.content) ?? "").trim();
       const rawToolCalls = Array.isArray(val.tool_calls) ? val.tool_calls : [];
@@ -323,7 +406,7 @@ export function parseAntigravityTranscript(
           timestampIso: ts,
           summary: summarizeReasoningText(thinking),
           text: thinking,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#thinking`),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#thinking`),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -336,7 +419,7 @@ export function parseAntigravityTranscript(
           nativePhase: null,
           accompaniedToolNames: toolNames,
           precedesDecisionTool: toolNames.some((n) => isDecisionToolName(n)),
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -366,11 +449,11 @@ export function parseAntigravityTranscript(
             toolKind: classifyToolKind(toolName),
             targetSummary: summarizeToolTarget(toolName, args),
             touchedFiles: extractTouchedFilesFromArgs(args),
-            inputText: stringifyCompact(args, 24000),
+            inputText: stringifyCompact(args),
             outputText: "",
             hasError: false,
             resultLineNumber: null,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#call-${tIdx}`),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#call-${tIdx}`),
             rawLineNumbers: [line.lineNumber],
           };
           draftItems.push(step);
@@ -388,37 +471,88 @@ export function parseAntigravityTranscript(
     }
 
     if (type === "GENERIC") {
+      const status = (asString(val.status) ?? "").toUpperCase();
+      if (status === "RUNNING" || status === "IN_PROGRESS" || status === "PENDING") {
+        // 非终态进度行不消耗待配对工具队首
+        rawRec.disposition = "removed_noise_or_meta";
+        rawRec.dispositionReason = `antigravity_generic_non_terminal:${status}`;
+        rawRec.dispositionDetail = `Antigravity 非终态 GENERIC 进度记录 (${status})，不消耗工具配对队列`;
+        continue;
+      }
+
       const rawContent = asString(val.content) ?? "";
+      const errorText = asString(val.error) ?? "";
       const body = stripGenericTimestampsHeader(rawContent);
       const pending = pendingQueue.shift();
 
       if (pending && pending.kind === "ask_question") {
         const questions = pending.questions ?? [];
-        applyAntigravityGenericAnswers(questions, body);
         const spanLines = [pending.lineNumber, line.lineNumber];
+        const isGenericError =
+          status === "ERROR" || status === "FAILED" || Boolean(errorText.trim());
+        const hasStructuredPrefix = /^A\d+\s*:/m.test(body);
+        const rejectionPattern =
+          /^\s*(?:error\s*:\s*)?(?:the\s+)?user\s+(?:cancelled|canceled|rejected|declined|dismissed)\b/i;
+        // 仅当状态为取消、出错附带取消说明，或无 A1: 前缀的简短系统拒绝回执时判拒绝；
+        // 不因成功 A1: 回答正文提及“user rejected”而误杀真实回答。
+        const isCancelledOrRejected =
+          status === "CANCELLED" ||
+          status === "CANCELED" ||
+          (isGenericError &&
+            /\buser\s+(?:cancelled|canceled|rejected|declined|dismissed)\b/i.test(
+              `${body}\n${errorText}`,
+            )) ||
+          (!hasStructuredPrefix && body.trim().length <= 240 && rejectionPattern.test(body));
+        const looksLikeNonAnswerOutput =
+          !body.trim() ||
+          (questions.length > 1 && !hasStructuredPrefix) ||
+          (!hasStructuredPrefix && NON_ANSWER_TOOL_OUTPUT_RE.test(body));
+
+        let resolutionState: StructuredDecisionResolutionState;
+        if (isCancelledOrRejected) {
+          resolutionState = "user_rejected_without_answering";
+        } else if (isGenericError || looksLikeNonAnswerOutput) {
+          resolutionState = hasLaterHumanAdvancing(line.lineNumber)
+            ? "abandoned_without_recorded_tool_result"
+            : "pending_or_no_answer_recorded";
+        } else {
+          const matched = applyAntigravityGenericAnswers(questions, body);
+          resolutionState = matched
+            ? "answered"
+            : hasLaterHumanAdvancing(line.lineNumber)
+              ? "abandoned_without_recorded_tool_result"
+              : "pending_or_no_answer_recorded";
+        }
+
         draftItems.push({
           kind: "structured_user_decision",
           timestampIso: ts ?? pending.timestampIso,
           decisionToolName: "ask_question",
           toolCallId: `step-${stepIndex}`,
           questions,
-          resolutionState: "answered",
+          resolutionState,
           followupPromptExcerpt: null,
-          sourceSpan: spanFromLines(parsedLines, spanLines, `${locator}#ask_question`),
+          sourceSpan: spanFromLines(lineIndex, spanLines, `${locator}#ask_question`),
           rawLineNumbers: spanLines,
         });
         continue;
       }
 
       if (pending && pending.toolStepDraft) {
-        pending.toolStepDraft.outputText = body || rawContent;
+        const combinedOutput = [body || rawContent, errorText ? `[error] ${errorText}` : ""]
+          .filter(Boolean)
+          .join("\n");
+        pending.toolStepDraft.outputText = combinedOutput;
         pending.toolStepDraft.resultLineNumber = line.lineNumber;
         pending.toolStepDraft.hasError =
-          asString(val.status) === "ERROR" ||
-          /Command exited with code [1-9]|^Error:/m.test(body);
+          status === "ERROR" ||
+          status === "FAILED" ||
+          Boolean(errorText.trim()) ||
+          (pending.toolStepDraft.toolKind === "command" &&
+            /Command exited with code [1-9]|^Error:/m.test(body));
         pending.toolStepDraft.rawLineNumbers.push(line.lineNumber);
         pending.toolStepDraft.sourceSpan = spanFromLines(
-          parsedLines,
+          lineIndex,
           pending.toolStepDraft.rawLineNumbers,
           pending.toolStepDraft.toolCallId ?? locator,
         );
@@ -432,11 +566,13 @@ export function parseAntigravityTranscript(
         kind: "system_event",
         timestampIso: ts,
         systemKind: "unpaired_generic",
-        summary: body.replace(/\s+/g, " ").slice(0, 96) || "GENERIC 输出",
-        text: body || rawContent,
+        summary: (body || errorText).replace(/\s+/g, " ").slice(0, 96) || "GENERIC 输出",
+        text: [body || rawContent, errorText ? `[error] ${errorText}` : ""]
+          .filter(Boolean)
+          .join("\n"),
         dispositionReason: "antigravity_unpaired_generic_step",
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -460,7 +596,7 @@ export function parseAntigravityTranscript(
         text,
         dispositionReason: `antigravity_${type.toLowerCase()}`,
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -475,18 +611,17 @@ export function parseAntigravityTranscript(
     if (pending.kind !== "ask_question") {
       continue;
     }
-    const hasLaterLine = parsedLines.some((l) => l.lineNumber > pending.lineNumber);
     draftItems.push({
       kind: "structured_user_decision",
       timestampIso: pending.timestampIso,
       decisionToolName: "ask_question",
       toolCallId: `line-${pending.lineNumber}#ask_question`,
       questions: pending.questions ?? [],
-      resolutionState: hasLaterLine
+      resolutionState: hasLaterHumanAdvancing(pending.lineNumber)
         ? "abandoned_without_recorded_tool_result"
         : "pending_or_no_answer_recorded",
       followupPromptExcerpt: null,
-      sourceSpan: spanFromLines(parsedLines, [pending.lineNumber], `line-${pending.lineNumber}`),
+      sourceSpan: spanFromLines(lineIndex, [pending.lineNumber], `line-${pending.lineNumber}`),
       rawLineNumbers: [pending.lineNumber],
     });
   }

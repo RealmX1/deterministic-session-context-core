@@ -4,11 +4,16 @@
  * 聚合 context.append_loop_event（content.part think/text 与 tool.call / tool.result）。
  */
 
-import { isRealUserPrompt, normalizePromptForDedup } from "../core/redaction-and-noise.ts";
+import {
+  isRealUserPrompt,
+  normalizePromptExactCaseForEnvelopeDedup,
+  parseProgrammaticPromptInjectionProvenanceBlock,
+} from "../core/redaction-and-noise.ts";
 import type { RawJsonlLineRecord } from "../core/schema.ts";
 import {
   asString,
   asTimestampIso,
+  buildParsedLineIndex,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
@@ -58,6 +63,7 @@ export function parseKimiTranscript(
   sourceFile = "<memory.jsonl>",
 ): AdapterParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
+  const lineIndex = buildParsedLineIndex(parsedLines);
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
 
@@ -147,7 +153,7 @@ export function parseKimiTranscript(
         rawRec.dispositionReason = "kimi_empty_turn_prompt";
         continue;
       }
-      const key = normalizePromptForDedup(promptText);
+      const key = normalizePromptExactCaseForEnvelopeDedup(promptText);
       seenTurnPrompts.set(key, (seenTurnPrompts.get(key) ?? 0) + 1);
 
       const unwrapped = splitKanbanWorkspacePreamble(promptText);
@@ -160,7 +166,7 @@ export function parseKimiTranscript(
           text: unwrapped.preamble,
           dispositionReason: "kanban_workspace_preamble_unwrapped",
           isDuplicateEnvelope: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#preamble`),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#preamble`),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -171,7 +177,7 @@ export function parseKimiTranscript(
         text: unwrapped.taskBody,
         rawTextBeforeUnwrap: unwrapped.preamble ? promptText : undefined,
         promptSource: "kimi_turn_prompt",
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -185,7 +191,7 @@ export function parseKimiTranscript(
       const originKind = asString(origin?.kind);
 
       if (role === "user") {
-        const key = normalizePromptForDedup(text);
+        const key = normalizePromptExactCaseForEnvelopeDedup(text);
         const quota = seenTurnPrompts.get(key) ?? 0;
         if (quota > 0) {
           seenTurnPrompts.set(key, quota - 1);
@@ -200,15 +206,16 @@ export function parseKimiTranscript(
             text: text.slice(0, 300),
             dispositionReason: "kimi_duplicate_user_append_message",
             isDuplicateEnvelope: true,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
           });
           continue;
         }
 
+        const declared = parseProgrammaticPromptInjectionProvenanceBlock(text);
         if (
           (originKind && originKind !== "human" && originKind !== "user") ||
-          !isRealUserPrompt(text)
+          (!declared && !isRealUserPrompt(text))
         ) {
           rawRec.disposition = "removed_noise_or_meta";
           rawRec.dispositionReason = "kimi_system_reminder_append_message";
@@ -221,18 +228,34 @@ export function parseKimiTranscript(
             text,
             dispositionReason: "kimi_system_reminder_append_message",
             isDuplicateEnvelope: false,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
           });
           continue;
         }
 
+        const unwrapped = splitKanbanWorkspacePreamble(text);
+        if (unwrapped.preamble) {
+          draftItems.push({
+            kind: "system_event",
+            timestampIso: ts,
+            systemKind: "kanban_workspace_preamble",
+            summary: "Kanban Task Workspace 工作区注入指引（已与真实 # Task 正文拆分）",
+            text: unwrapped.preamble,
+            dispositionReason: "kanban_workspace_preamble_unwrapped",
+            isDuplicateEnvelope: false,
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#preamble`),
+            rawLineNumbers: [line.lineNumber],
+          });
+        }
+
         draftItems.push({
           kind: "user_prompt",
           timestampIso: ts,
-          text,
+          text: unwrapped.taskBody,
+          rawTextBeforeUnwrap: unwrapped.preamble ? text : undefined,
           promptSource: "kimi_context_append_message",
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -246,7 +269,7 @@ export function parseKimiTranscript(
           nativePhase: null,
           accompaniedToolNames: [],
           precedesDecisionTool: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -262,9 +285,13 @@ export function parseKimiTranscript(
         continue;
       }
       const evType = asString(ev.type);
+      const explicitTurnId = asString(ev.turnId);
+      const explicitStep = typeof ev.step === "number" ? ev.step : null;
       const stepKey =
         asString(ev.stepUuid) ??
-        `${asString(ev.turnId) ?? "0"}:${typeof ev.step === "number" ? ev.step : 0}`;
+        (explicitTurnId !== null || explicitStep !== null
+          ? `${explicitTurnId ?? "0"}:${explicitStep ?? 0}`
+          : locator);
 
       if (evType === "content.part") {
         const part = isRecord(ev.part) ? ev.part : null;
@@ -301,11 +328,11 @@ export function parseKimiTranscript(
           toolKind: classifyToolKind(toolName),
           targetSummary: summarizeToolTarget(toolName, args),
           touchedFiles: extractTouchedFilesFromArgs(args),
-          inputText: stringifyCompact(args, 24000),
+          inputText: stringifyCompact(args),
           outputText: "",
           hasError: false,
           resultLineNumber: null,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], callId),
           rawLineNumbers: [line.lineNumber],
         };
         toolStepByCallId.set(callId, step);
@@ -317,8 +344,8 @@ export function parseKimiTranscript(
         const callId = asString(ev.toolCallId) ?? locator;
         const resultObj = isRecord(ev.result) ? ev.result : null;
         const outputText = resultObj
-          ? (asString(resultObj.output) ?? stringifyCompact(resultObj, 24000))
-          : stringifyCompact(ev.result, 24000);
+          ? (asString(resultObj.output) ?? stringifyCompact(resultObj))
+          : stringifyCompact(ev.result);
         const isError =
           resultObj?.isError === true ||
           resultObj?.is_error === true ||
@@ -330,7 +357,7 @@ export function parseKimiTranscript(
           existing.hasError = isError;
           existing.resultLineNumber = line.lineNumber;
           existing.rawLineNumbers.push(line.lineNumber);
-          existing.sourceSpan = spanFromLines(parsedLines, existing.rawLineNumbers, callId);
+          existing.sourceSpan = spanFromLines(lineIndex, existing.rawLineNumbers, callId);
         } else {
           draftItems.push({
             kind: "tool_step",
@@ -344,7 +371,7 @@ export function parseKimiTranscript(
             outputText,
             hasError: isError,
             resultLineNumber: line.lineNumber,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], callId),
             rawLineNumbers: [line.lineNumber],
           });
         }
@@ -373,7 +400,7 @@ export function parseKimiTranscript(
           timestampIso: buf.timestampIso,
           summary: summarizeReasoningText(thinkText),
           text: thinkText,
-          sourceSpan: spanFromLines(parsedLines, buf.thinkLines, `${key}#think`),
+          sourceSpan: spanFromLines(lineIndex, buf.thinkLines, `${key}#think`),
           rawLineNumbers: [...buf.thinkLines],
         });
       }
@@ -388,7 +415,7 @@ export function parseKimiTranscript(
           nativePhase: null,
           accompaniedToolNames: [...buf.toolNames],
           precedesDecisionTool: buf.toolNames.some((n) => isDecisionToolName(n)),
-          sourceSpan: spanFromLines(parsedLines, buf.textLines, `${key}#text`),
+          sourceSpan: spanFromLines(lineIndex, buf.textLines, `${key}#text`),
           rawLineNumbers: [...buf.textLines],
         });
       }

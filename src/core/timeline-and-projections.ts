@@ -93,7 +93,10 @@ function maybeRedact(
   return res.text;
 }
 
-function truncateUtf8ByBytes(text: string, maxBytes: number): string {
+export function truncateUtf8ByBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return "";
+  }
   if (utf8ByteLength(text) <= maxBytes) {
     return text;
   }
@@ -108,7 +111,42 @@ function truncateUtf8ByBytes(text: string, maxBytes: number): string {
       hi = mid - 1;
     }
   }
+  // 避开切在 UTF-16 高代理（0xD800..0xDBFF）处导致孤立代理乱码
+  if (lo > 0 && lo < text.length) {
+    const lastCode = text.charCodeAt(lo - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      lo -= 1;
+    }
+  }
   return text.slice(0, lo);
+}
+
+function truncateUtf8SuffixByBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return "";
+  }
+  if (utf8ByteLength(text) <= maxBytes) {
+    return text;
+  }
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (utf8ByteLength(text.slice(mid)) <= maxBytes) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  let start = lo;
+  // 避开从 UTF-16 低代理（0xDC00..0xDFFF）开始切分
+  if (start > 0 && start < text.length) {
+    const firstCode = text.charCodeAt(start);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      start += 1;
+    }
+  }
+  return text.slice(start);
 }
 
 function clampLevel2Content(
@@ -121,15 +159,17 @@ function clampLevel2Content(
   if (fullBytes <= maxBytes) {
     return { content, truncated: false, byteLength: fullBytes };
   }
-  const half = Math.max(512, Math.floor((maxBytes - 256) / 2));
-  const head = truncateUtf8ByBytes(content, half);
-  // 尾部按字符近似截取后再按字节校准
-  const approxTailChars = Math.min(content.length, half);
-  let tail = content.slice(content.length - approxTailChars);
-  while (utf8ByteLength(tail) > half && tail.length > 64) {
-    tail = tail.slice(Math.floor(tail.length / 4));
-  }
   const notice = `\n\n...[TRUNCATED: 原始 ${fullBytes} bytes 超出单文件上限 ${maxBytes} bytes；原 transcript 字节区间 ${startByteOffset}..${endByteOffset}]...\n\n`;
+  const noticeBytes = utf8ByteLength(notice);
+  if (maxBytes <= noticeBytes + 16) {
+    const strictPrefix = truncateUtf8ByBytes(content, maxBytes);
+    return { content: strictPrefix, truncated: true, byteLength: fullBytes };
+  }
+  const remaining = maxBytes - noticeBytes;
+  const headBudget = Math.floor(remaining / 2);
+  const tailBudget = remaining - headBudget;
+  const head = truncateUtf8ByBytes(content, headBudget);
+  const tail = truncateUtf8SuffixByBytes(content, tailBudget);
   const combined = `${head}${notice}${tail}`;
   return { content: combined, truncated: true, byteLength: fullBytes };
 }
@@ -218,15 +258,6 @@ export function classifyAssistantTier(
     return {
       tier: "mid_turn_substantive_analysis",
       reason: `回合中途实质性分析段落（${reasons.join("、")}）；默认留 Level 0，可一键切至 Level 1 对比`,
-      metrics,
-    };
-  }
-
-  // 若虽不是最后一条但既不伴随工具且本轮之后也无工具，且是最后一条文本，则兜底为 turn_final_response
-  if (isLastNonCommentaryInTurn && draft.accompaniedToolNames.length === 0) {
-    return {
-      tier: "turn_final_response",
-      reason: "本轮收尾回复",
       metrics,
     };
   }
@@ -558,6 +589,7 @@ export function projectStrictIntentEvidence(
               userAnswerState: item.resolutionState,
               selectedOptionLabels: q.selectedOptionLabels,
               freeTextNote: q.freeTextNote,
+              rawAnswerText: q.rawAnswerText,
               followupPromptExcerpt: item.followupPromptExcerpt,
             },
             item.redactionHits,
@@ -604,7 +636,59 @@ export function projectStrictIntentEvidence(
               item.redactionHits,
             ),
           );
+        } else if (
+          item.resolutionState === "answered" &&
+          q.selectedOptionLabels.length === 0 &&
+          q.rawAnswerText &&
+          q.rawAnswerText.trim()
+        ) {
+          // 缺失结构化 toolUseResult 但记录了已作答原始文本时，不丢弃用户回答信号
+          signals.push(
+            makeStrictSignal(
+              metadata.harness,
+              metadata.sourceFile,
+              "structured_question_free_text_note",
+              q.rawAnswerText.trim(),
+              item.timestampIso,
+              `${baseLocator}#raw-answer`,
+              item.sourceSpan.startLine,
+              item.sourceSpan.endLine,
+              {
+                decisionToolName: item.decisionToolName,
+                questionText: q.questionText,
+                selectedOptionLabels: [],
+                fromRawAnswerFallback: true,
+              },
+              item.redactionHits,
+            ),
+          );
         }
+      }
+
+      // 用户拒绝结构化问答且附带内联修改意见时，产出独立高置信真人意图信号
+      if (
+        item.resolutionState === "user_rejected_without_answering" &&
+        item.followupPromptExcerpt &&
+        item.followupPromptExcerpt.trim()
+      ) {
+        signals.push(
+          makeStrictSignal(
+            metadata.harness,
+            metadata.sourceFile,
+            "structured_question_free_text_note",
+            item.followupPromptExcerpt.trim(),
+            item.timestampIso,
+            `${item.sourceSpan.sourceLocator}#rejection-followup`,
+            item.sourceSpan.startLine,
+            item.sourceSpan.endLine,
+            {
+              decisionToolName: item.decisionToolName,
+              resolutionState: item.resolutionState,
+              isInlineRejectionInstruction: true,
+            },
+            item.redactionHits,
+          ),
+        );
       }
       continue;
     }
@@ -778,16 +862,52 @@ function buildLegacyKanbanComparison(
           preview: item.questions.map((q) => q.questionText).join(" / ").slice(0, 160),
         });
       } else {
+        // 对齐现行 read-task-session-intent-material.ts：按 toolCallId 配对，
+        // 只要存在配对工具结果行（即使被取消/报错）旧流程都会收录为 user_question_answer。
         capturedItems.push({
-          legacyKind: "structured_answer",
+          legacyKind: "user_question",
           sourceItemId: item.id,
           startLine: item.sourceSpan.startLine,
           endLine: item.sourceSpan.endLine,
-          textPreview: item.questions
-            .map((q) => `${q.questionText} => ${q.selectedOptionLabels.join(", ") || q.freeTextNote || "(未答)"}`)
-            .join(" | ")
-            .slice(0, 180),
+          textPreview: item.questions.map((q) => q.questionText).join(" | ").slice(0, 180),
         });
+        const hasPairedToolResultLine =
+          item.resolutionState === "answered" ||
+          item.resolutionState === "user_rejected_without_answering" ||
+          item.sourceSpan.endLine > item.sourceSpan.startLine;
+        if (hasPairedToolResultLine) {
+          capturedItems.push({
+            legacyKind: "user_question_answer",
+            sourceItemId: item.id,
+            startLine: item.sourceSpan.startLine,
+            endLine: item.sourceSpan.endLine,
+            textPreview:
+              item.resolutionState === "answered"
+                ? item.questions
+                    .map(
+                      (q) =>
+                        `${q.questionText} => ${q.selectedOptionLabels.join(", ") || q.freeTextNote || q.rawAnswerText || "(未答)"}`,
+                    )
+                    .join(" | ")
+                    .slice(0, 180)
+                : `[旧口径按 toolCallId 误收非回答工具结果 · ${item.resolutionState}] ${item.followupPromptExcerpt || "(工具错误/取消回执)"}`.slice(
+                    0,
+                    180,
+                  ),
+          });
+          if (item.resolutionState !== "answered") {
+            missedItems.push({
+              sourceItemId: item.id,
+              kind: "false_positive_legacy_question_answer",
+              startLine: item.sourceSpan.startLine,
+              reasonMissedInLegacy: `现行 read-task-session-intent-material.ts 仅按 toolCallId 配对结果，未校验状态，会将 ${item.resolutionState} 工具错误/取消回执混作 user_question_answer`,
+              preview: (item.followupPromptExcerpt || item.questions.map((q) => q.questionText).join(" / ")).slice(
+                0,
+                160,
+              ),
+            });
+          }
+        }
         missedItems.push({
           sourceItemId: item.id,
           kind: "document_reader_collapsed_decision",
@@ -801,23 +921,13 @@ function buildLegacyKanbanComparison(
     }
 
     if (item.kind === "plan_lifecycle_event") {
-      if (item.stage === "approved" || item.stage === "proposed") {
-        capturedItems.push({
-          legacyKind: "plan_event",
-          sourceItemId: item.id,
-          startLine: item.sourceSpan.startLine,
-          endLine: item.sourceSpan.endLine,
-          textPreview: (item.planText ?? item.approvalEvidence ?? item.stage).slice(0, 180),
-        });
-      } else {
-        missedItems.push({
-          sourceItemId: item.id,
-          kind: "plan_lifecycle_event",
-          startLine: item.sourceSpan.startLine,
-          reasonMissedInLegacy: `现行 4 类口径不区分计划拒绝与拒绝后修改指令 (${item.stage})`,
-          preview: (item.followupInstructionText ?? item.planText ?? item.stage).slice(0, 160),
-        });
-      }
+      missedItems.push({
+        sourceItemId: item.id,
+        kind: "plan_lifecycle_event",
+        startLine: item.sourceSpan.startLine,
+        reasonMissedInLegacy: `现行 read-task-session-intent-material.ts 仅含 4 类（user_prompt / agent_turn_final_response / user_question / user_question_answer），不提取计划生命周期事件 (${item.stage})`,
+        preview: (item.followupInstructionText ?? item.planText ?? item.approvalEvidence ?? item.stage).slice(0, 160),
+      });
       continue;
     }
 
@@ -835,7 +945,7 @@ function buildLegacyKanbanComparison(
     if (item.kind === "assistant_message") {
       if (item.tier === "turn_final_response") {
         capturedItems.push({
-          legacyKind: "assistant_final",
+          legacyKind: "agent_turn_final_response",
           sourceItemId: item.id,
           startLine: item.sourceSpan.startLine,
           endLine: item.sourceSpan.endLine,
@@ -913,10 +1023,14 @@ export function buildSessionExtractionTrace(
     rawLineByNo.set(r.lineNumber, r);
   }
 
-  // 第一步：为每条 draft 分配 turnNumber（按人类用户输入边界递增）
+  // 第一步：为每条 draft 分配 turnNumber（按人类用户输入边界递增，前置 system_event 不消耗 Turn 1）
   const turnNumbers: number[] = [];
   let currentTurn = 0;
   for (const draft of parsed.draftItems) {
+    if (draft.kind === "system_event") {
+      turnNumbers.push(currentTurn === 0 ? 1 : currentTurn);
+      continue;
+    }
     if (draft.kind === "user_prompt") {
       const declared = parseProgrammaticPromptInjectionProvenanceBlock(draft.text);
       const isMachineOnly =
@@ -1030,6 +1144,7 @@ export function buildSessionExtractionTrace(
     if (draft.kind === "structured_user_decision") {
       const questions = draft.questions.map((q) => ({
         ...q,
+        header: q.header ? maybeRedact(q.header, options.redactSecrets, hits) : null,
         questionText: maybeRedact(q.questionText, options.redactSecrets, hits),
         options: q.options.map((o) => ({
           label: maybeRedact(o.label, options.redactSecrets, hits),
@@ -1247,7 +1362,9 @@ export function buildSessionExtractionTrace(
   }
 
   // 第三步：组装 Level 0 / Level 1（含完整过渡句与折叠分析段落）/ Level 2（重负载原文）
+  // documentReader 保留程序化注入与纯确认词供人审阅；condensed 按开关过滤，二者共享同构 activityGroup ID。
   const level0Entries: Level0Entry[] = [];
+  const readerLevel0Entries: Level0Entry[] = [];
   const activityGroups: ActivityGroup[] = [];
   const level2Items: Level2HeavyItem[] = [];
   let groupSeq = 0;
@@ -1331,11 +1448,13 @@ export function buildSessionExtractionTrace(
     };
     g.summaryLine = buildActivityGroupSummaryLine(g);
     activityGroups.push(g);
-    level0Entries.push({
+    const grpEntry: Level0Entry = {
       entryKind: "activity_group",
       groupId: g.groupId,
       group: g,
-    });
+    };
+    level0Entries.push(grpEntry);
+    readerLevel0Entries.push(grpEntry);
     openGroup = null;
   };
 
@@ -1375,6 +1494,9 @@ export function buildSessionExtractionTrace(
         options.dropPureAcknowledgementsInCondensed && item.isPureAcknowledgement;
 
       if (hideAsMachine || hideAsPureAck) {
+        // documentReader 保留供人审阅（带程序化/纯确认角标），condensed 隐藏以保主干纯净
+        flushOpenGroup();
+        readerLevel0Entries.push({ entryKind: "canonical_item", itemId: item.id, item });
         markLines(
           item.id,
           "removed_noise_or_meta",
@@ -1389,14 +1511,18 @@ export function buildSessionExtractionTrace(
       }
 
       flushOpenGroup();
-      level0Entries.push({ entryKind: "canonical_item", itemId: item.id, item });
+      const userEntry: Level0Entry = { entryKind: "canonical_item", itemId: item.id, item };
+      level0Entries.push(userEntry);
+      readerLevel0Entries.push(userEntry);
       markLines(item.id, "kept_level0", "human_user_prompt", "保留在 Level 0：真实用户输入");
       continue;
     }
 
     if (item.kind === "structured_user_decision") {
       flushOpenGroup();
-      level0Entries.push({ entryKind: "canonical_item", itemId: item.id, item });
+      const decEntry: Level0Entry = { entryKind: "canonical_item", itemId: item.id, item };
+      level0Entries.push(decEntry);
+      readerLevel0Entries.push(decEntry);
       markLines(
         item.id,
         "kept_level0",
@@ -1408,7 +1534,9 @@ export function buildSessionExtractionTrace(
 
     if (item.kind === "plan_lifecycle_event") {
       flushOpenGroup();
-      level0Entries.push({ entryKind: "canonical_item", itemId: item.id, item });
+      const planEntry: Level0Entry = { entryKind: "canonical_item", itemId: item.id, item };
+      level0Entries.push(planEntry);
+      readerLevel0Entries.push(planEntry);
       markLines(
         item.id,
         "kept_level0",
@@ -1420,7 +1548,9 @@ export function buildSessionExtractionTrace(
 
     if (item.kind === "tool_rejection_event") {
       flushOpenGroup();
-      level0Entries.push({ entryKind: "canonical_item", itemId: item.id, item });
+      const rejEntry: Level0Entry = { entryKind: "canonical_item", itemId: item.id, item };
+      level0Entries.push(rejEntry);
+      readerLevel0Entries.push(rejEntry);
       markLines(
         item.id,
         "kept_level0",
@@ -1439,7 +1569,9 @@ export function buildSessionExtractionTrace(
 
       if (keepInLevel0) {
         flushOpenGroup();
-        level0Entries.push({ entryKind: "canonical_item", itemId: item.id, item });
+        const asstEntry: Level0Entry = { entryKind: "canonical_item", itemId: item.id, item };
+        level0Entries.push(asstEntry);
+        readerLevel0Entries.push(asstEntry);
         markLines(item.id, "kept_level0", `assistant_${item.tier}`, item.classificationReason);
         continue;
       }
@@ -1664,7 +1796,7 @@ export function buildSessionExtractionTrace(
   }
 
   const documentReader: DocumentReaderProjection = {
-    level0Entries,
+    level0Entries: readerLevel0Entries,
     activityGroupsById,
     level2ItemsById,
   };
@@ -1721,11 +1853,21 @@ export function buildSessionExtractionTrace(
     },
   };
 
+  const parseErrorLineCount = rawLines.filter((l) => l.parseError).length;
+  const effectiveKnownStructuralGaps = [
+    ...parsed.knownStructuralGaps,
+    ...(parseErrorLineCount > 0
+      ? [
+          `原始转录包含 ${parseErrorLineCount} 行 JSON 解析失败记录（常见于截断或损坏行），提取结果按 partial_with_known_structural_gaps 标定`,
+        ]
+      : []),
+  ];
+
   const strictIntent = projectStrictIntentEvidence(canonicalItems, {
     harness: parsed.harness,
     sessionId: parsed.sessionId,
     sourceFile: parsed.sourceFile,
-    knownStructuralGaps: parsed.knownStructuralGaps,
+    knownStructuralGaps: effectiveKnownStructuralGaps,
   });
 
   const legacyComparison = buildLegacyKanbanComparison(canonicalItems);
@@ -1745,7 +1887,7 @@ export function buildSessionExtractionTrace(
       sourceFile: parsed.sourceFile,
       startedAtIso: timestamps[0] ?? null,
       endedAtIso: timestamps[timestamps.length - 1] ?? null,
-      knownStructuralGaps: [...parsed.knownStructuralGaps],
+      knownStructuralGaps: effectiveKnownStructuralGaps,
     },
     options,
     rawLines,
@@ -1757,8 +1899,16 @@ export function buildSessionExtractionTrace(
   };
 }
 
+export interface OmittedLevel2ItemRange {
+  startByteOffset: number;
+  endByteOffset: number;
+}
+
 /** 渲染单个过程组 ag-NNN 的 Level 1 Markdown（供文件系统包与可视化复用，零 node:* 依赖）。 */
-export function renderActivityGroupLevel1Markdown(group: ActivityGroup): string {
+export function renderActivityGroupLevel1Markdown(
+  group: ActivityGroup,
+  omittedLevel2Items?: ReadonlyMap<string, OmittedLevel2ItemRange>,
+): string {
   const lines: string[] = [];
   lines.push(`# 过程组 \`${group.groupId}\`（Level 1 · 过程叙事与工具/推理骨架）`);
   lines.push("");
@@ -1785,8 +1935,15 @@ export function renderActivityGroupLevel1Markdown(group: ActivityGroup): string 
       lines.push("");
       lines.push(entry.text);
       if (entry.overflowTruncated && entry.overflowItemId) {
+        const omitted = omittedLevel2Items?.get(entry.overflowItemId);
         lines.push("");
-        lines.push(`> 完整原文已溢出至 Level 2：\`Read("items/${entry.overflowItemId}.txt")\``);
+        if (omitted) {
+          lines.push(
+            `> 完整原文因整包字节预算省略（未落盘 \`items/${entry.overflowItemId}.txt\`；原 transcript 字节区间 ${omitted.startByteOffset}..${omitted.endByteOffset}）`,
+          );
+        } else {
+          lines.push(`> 完整原文已溢出至 Level 2：\`Read("items/${entry.overflowItemId}.txt")\``);
+        }
       }
       lines.push("");
     }
@@ -1810,8 +1967,12 @@ export function renderActivityGroupLevel1Markdown(group: ActivityGroup): string 
         .replace(/\|/g, "\\|")
         .replace(/\r?\n/g, " ");
       const status = sk.hasError ? "⚠ ERROR" : "OK";
+      const omitted = omittedLevel2Items?.get(sk.itemId);
+      const drilldownCell = omitted
+        ? `超预算省略（原字节区间 ${omitted.startByteOffset}..${omitted.endByteOffset}）`
+        : `\`Read("items/${sk.itemId}.txt")\``;
       lines.push(
-        `| \`${sk.itemId}\` | ${kindLabel} | ${target} | ${status} | ${formatByteSize(sk.byteLength)} | \`Read("items/${sk.itemId}.txt")\` |`,
+        `| \`${sk.itemId}\` | ${kindLabel} | ${target} | ${status} | ${formatByteSize(sk.byteLength)} | ${drilldownCell} |`,
       );
     }
   }

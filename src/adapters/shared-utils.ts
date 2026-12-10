@@ -30,11 +30,11 @@ export function asTimestampIso(value: unknown): string | null {
   return null;
 }
 
-/** 将 JSONL 全文按行切片，记录精确 1-based 行号与 UTF-8 字节偏移。 */
+/** 将 JSONL 全文按物理行切片，空行也保持物理 1-based 行号对齐，并记录 UTF-8 字节偏移。 */
 export function parseRawJsonlLines(jsonlText: string): ParsedJsonlLine[] {
   const lines: ParsedJsonlLine[] = [];
   let offsetBytes = 0;
-  let lineNumber = 0;
+  let physicalLineNumber = 0;
   let pos = 0;
   const totalLen = jsonlText.length;
 
@@ -46,9 +46,9 @@ export function parseRawJsonlLines(jsonlText: string): ParsedJsonlLine[] {
     const byteLength = utf8ByteLength(rawSegment);
     const advanceBytes = utf8ByteLength(segmentWithNewline);
 
+    physicalLineNumber += 1;
     const trimmed = rawSegment.trim();
     if (trimmed.length > 0) {
-      lineNumber += 1;
       let parsed: Record<string, unknown> | null = null;
       let parseError = false;
       try {
@@ -62,7 +62,7 @@ export function parseRawJsonlLines(jsonlText: string): ParsedJsonlLine[] {
         parseError = true;
       }
       lines.push({
-        lineNumber,
+        lineNumber: physicalLineNumber,
         byteOffset: offsetBytes,
         byteLength,
         rawLine: rawSegment,
@@ -84,6 +84,16 @@ export function parseRawJsonlLines(jsonlText: string): ParsedJsonlLine[] {
   return lines;
 }
 
+export function buildParsedLineIndex(
+  parsedLines: readonly ParsedJsonlLine[],
+): Map<number, ParsedJsonlLine> {
+  const map = new Map<number, ParsedJsonlLine>();
+  for (const line of parsedLines) {
+    map.set(line.lineNumber, line);
+  }
+  return map;
+}
+
 export function makeInitialRawLineRecord(
   line: ParsedJsonlLine,
   recordType: string,
@@ -98,7 +108,7 @@ export function makeInitialRawLineRecord(
     parseError: line.parseError,
     recordType,
     timestampIso,
-    disposition: line.parseError ? "removed_noise_or_meta" : "removed_noise_or_meta",
+    disposition: "removed_noise_or_meta",
     dispositionReason: line.parseError ? "malformed_json_line" : "unmapped_metadata_record",
     dispositionDetail: line.parseError
       ? "JSON 解析失败（常见于 transcript 末尾半截行）"
@@ -110,7 +120,7 @@ export function makeInitialRawLineRecord(
 }
 
 export function spanFromLines(
-  parsedLines: readonly ParsedJsonlLine[],
+  parsedLinesOrIndex: readonly ParsedJsonlLine[] | ReadonlyMap<number, ParsedJsonlLine>,
   lineNumbers: readonly number[],
   locator: string,
 ): SourceSpan {
@@ -123,16 +133,22 @@ export function spanFromLines(
       sourceLocator: locator,
     };
   }
-  const byNo = new Map<number, ParsedJsonlLine>();
-  for (const l of parsedLines) {
-    byNo.set(l.lineNumber, l);
+  const byNo =
+    parsedLinesOrIndex instanceof Map
+      ? parsedLinesOrIndex
+      : buildParsedLineIndex(parsedLinesOrIndex as readonly ParsedJsonlLine[]);
+  let minLine = lineNumbers[0]!;
+  let maxLine = lineNumbers[0]!;
+  for (let i = 1; i < lineNumbers.length; i += 1) {
+    const n = lineNumbers[i]!;
+    if (n < minLine) minLine = n;
+    if (n > maxLine) maxLine = n;
   }
-  const sorted = [...lineNumbers].sort((a, b) => a - b);
-  const first = byNo.get(sorted[0]!);
-  const last = byNo.get(sorted[sorted.length - 1]!);
+  const first = byNo.get(minLine);
+  const last = byNo.get(maxLine);
   return {
-    startLine: sorted[0]!,
-    endLine: sorted[sorted.length - 1]!,
+    startLine: minLine,
+    endLine: maxLine,
     startByteOffset: first?.byteOffset ?? 0,
     endByteOffset: last ? last.byteOffset + last.byteLength : 0,
     sourceLocator: locator,
@@ -294,19 +310,140 @@ export function summarizeToolTarget(toolName: string, args: unknown): string {
   return toolName;
 }
 
-export function stringifyCompact(value: unknown, maxChars = 64000): string {
+/**
+ * 将工具入参或输出转为文本；对原始字符串不提前截断（由 Level 2 clampLevel2Content 统一头尾截断并记录真实字节数），
+ * 仅对极端超大对象序列化做头尾保留防 OOM 保护。
+ */
+export function stringifyCompact(value: unknown, maxObjectChars = 4_000_000): string {
   if (typeof value === "string") {
-    return value.length > maxChars ? `${value.slice(0, maxChars)}\n...[truncated]` : value;
+    return value;
   }
   if (value === null || value === undefined) {
     return "";
   }
   try {
     const raw = JSON.stringify(value, null, 2);
-    return raw.length > maxChars ? `${raw.slice(0, maxChars)}\n...[truncated]` : raw;
+    if (raw.length <= maxObjectChars) {
+      return raw;
+    }
+    const half = Math.floor(maxObjectChars / 2);
+    return `${raw.slice(0, half)}\n...[middle omitted, total ${raw.length} chars]...\n${raw.slice(raw.length - half)}`;
   } catch {
     return String(value);
   }
+}
+
+/**
+ * 在不破坏含逗号选项标签、也不从自然语言否定句内部误抓选项的前提下解析多选/单选回答：
+ * 采用按分隔符边界的前缀贪婪匹配；未匹配到已知选项的片段全部归入 freeTextRemainder。
+ */
+export function matchOptionLabelsFromAnswerText(
+  rawAnswer: string,
+  options: ReadonlyArray<{ label: string }>,
+  multiSelect: boolean,
+): { selectedLabels: string[]; freeTextRemainder: string | null } {
+  const trimmed = (rawAnswer || "").trim();
+  if (!trimmed) {
+    return { selectedLabels: [], freeTextRemainder: null };
+  }
+  const normalizeOpt = (s: string): string => s.replace(/^\(Recommended\)\s*/i, "").trim();
+
+  // 1. 整串精确匹配单个选项
+  for (const opt of options) {
+    if (trimmed === opt.label || normalizeOpt(trimmed) === normalizeOpt(opt.label)) {
+      return { selectedLabels: [opt.label], freeTextRemainder: null };
+    }
+  }
+
+  if (!multiSelect) {
+    return { selectedLabels: [], freeTextRemainder: trimmed };
+  }
+
+  if (options.length === 0) {
+    const fallback = trimmed
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return { selectedLabels: fallback, freeTextRemainder: null };
+  }
+
+  // 2. 多选前缀贪婪分词：只在当前分段起始处对齐已知选项（由长到短），且结束处必须是分隔符或结尾
+  const candidates: Array<{ canonicalLabel: string; variant: string }> = [];
+  for (const opt of options) {
+    candidates.push({ canonicalLabel: opt.label, variant: opt.label });
+    const norm = normalizeOpt(opt.label);
+    if (norm && norm !== opt.label) {
+      candidates.push({ canonicalLabel: opt.label, variant: norm });
+    }
+  }
+  candidates.sort((a, b) => b.variant.length - a.variant.length);
+
+  const selected: string[] = [];
+  const freeSegments: string[] = [];
+  let cursor = 0;
+  const len = trimmed.length;
+
+  const isSeparator = (ch: string): boolean =>
+    ch === "," || ch === "，" || ch === ";" || ch === "；" || ch === "\n" || ch === "|";
+
+  while (cursor < len) {
+    while (cursor < len && (/\s/.test(trimmed[cursor]!) || isSeparator(trimmed[cursor]!))) {
+      cursor += 1;
+    }
+    if (cursor >= len) {
+      break;
+    }
+
+    let matchedCand: { canonicalLabel: string; variant: string } | null = null;
+    for (const cand of candidates) {
+      if (!trimmed.startsWith(cand.variant, cursor)) {
+        continue;
+      }
+      const afterPos = cursor + cand.variant.length;
+      if (afterPos === len) {
+        matchedCand = cand;
+        break;
+      }
+      // 跳过选项后的水平空白，检查是否紧跟明确分隔符或换行结束
+      let probe = afterPos;
+      while (probe < len && (trimmed[probe] === " " || trimmed[probe] === "\t" || trimmed[probe] === "\r")) {
+        probe += 1;
+      }
+      if (probe === len || isSeparator(trimmed[probe]!)) {
+        matchedCand = cand;
+        break;
+      }
+    }
+
+    if (matchedCand) {
+      if (!selected.includes(matchedCand.canonicalLabel)) {
+        selected.push(matchedCand.canonicalLabel);
+      }
+      cursor += matchedCand.variant.length;
+      continue;
+    }
+
+    // 当前分段不是已知选项：消费至下一个强分隔符（逗号/分号/换行/竖线）并记为自由文本
+    let nextSep = cursor;
+    while (nextSep < len && !isSeparator(trimmed[nextSep]!)) {
+      nextSep += 1;
+    }
+    const seg = trimmed.slice(cursor, nextSep).trim();
+    if (seg) {
+      freeSegments.push(seg);
+    }
+    cursor = nextSep + 1;
+  }
+
+  if (selected.length === 0) {
+    // 有预设选项但一个都没对齐，整段视为自由回答而非拆分成选项
+    return { selectedLabels: [], freeTextRemainder: trimmed };
+  }
+
+  return {
+    selectedLabels: selected,
+    freeTextRemainder: freeSegments.length > 0 ? freeSegments.join(", ") : null,
+  };
 }
 
 export interface UnwrappedKanbanPrompt {

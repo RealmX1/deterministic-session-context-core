@@ -2,14 +2,10 @@
   "name": "deterministic-session-context-core",
   "version": "0.1.0",
   "description": "多 Harness（Claude Code / Codex / Antigravity CLI / Kimi Code / OMP）确定性会话缩略、用户意图证据提取与人机同构 3 级逐级下探单源核心包。",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/RealmX1/deterministic-session-context-core.git"
-  },
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "bin": {
     "deterministic-session-context": "dist/cli/index.js"

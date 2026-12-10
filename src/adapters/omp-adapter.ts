@@ -4,11 +4,15 @@
  * 配对 assistant content[] 中的 thinking / text / toolCall 与 toolResult。
  */
 
-import { isRealUserPrompt } from "../core/redaction-and-noise.ts";
+import {
+  isRealUserPrompt,
+  parseProgrammaticPromptInjectionProvenanceBlock,
+} from "../core/redaction-and-noise.ts";
 import type { RawJsonlLineRecord } from "../core/schema.ts";
 import {
   asString,
   asTimestampIso,
+  buildParsedLineIndex,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
@@ -48,6 +52,7 @@ export function parseOmpTranscript(
   sourceFile = "<memory.jsonl>",
 ): AdapterParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
+  const lineIndex = buildParsedLineIndex(parsedLines);
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
 
@@ -124,7 +129,7 @@ export function parseOmpTranscript(
           text,
           dispositionReason: rawRec.dispositionReason,
           isDuplicateEnvelope: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], id),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], id),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -157,8 +162,9 @@ export function parseOmpTranscript(
       const isNonUserAttr =
         attribution !== null && attribution !== "user" && attribution !== "human";
       const text = extractOmpContentText(msg.content);
+      const declared = parseProgrammaticPromptInjectionProvenanceBlock(text);
 
-      if (isSynthetic || isNonUserAttr || !isRealUserPrompt(text)) {
+      if (isSynthetic || isNonUserAttr || (!declared && !isRealUserPrompt(text))) {
         rawRec.disposition = "removed_noise_or_meta";
         rawRec.dispositionReason = isSynthetic
           ? "omp_synthetic_user_message"
@@ -174,7 +180,7 @@ export function parseOmpTranscript(
           text,
           dispositionReason: rawRec.dispositionReason,
           isDuplicateEnvelope: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], id),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], id),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -190,7 +196,7 @@ export function parseOmpTranscript(
           text: unwrapped.preamble,
           dispositionReason: "kanban_workspace_preamble_unwrapped",
           isDuplicateEnvelope: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${id}#preamble`),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${id}#preamble`),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -201,7 +207,7 @@ export function parseOmpTranscript(
         text: unwrapped.taskBody,
         rawTextBeforeUnwrap: unwrapped.preamble ? text : undefined,
         promptSource: attribution ?? "omp_user",
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], id),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], id),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -217,7 +223,7 @@ export function parseOmpTranscript(
           nativePhase: null,
           accompaniedToolNames: [],
           precedesDecisionTool: false,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], id),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], id),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -260,7 +266,7 @@ export function parseOmpTranscript(
           timestampIso: msgTs,
           summary: summarizeReasoningText(combined),
           text: combined,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${id}#thinking`),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${id}#thinking`),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -274,7 +280,7 @@ export function parseOmpTranscript(
           nativePhase: null,
           accompaniedToolNames: toolNames,
           precedesDecisionTool: toolNames.some((n) => isDecisionToolName(n)),
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], id),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], id),
           rawLineNumbers: [line.lineNumber],
         });
       }
@@ -288,11 +294,11 @@ export function parseOmpTranscript(
           toolKind: classifyToolKind(tc.name),
           targetSummary: summarizeToolTarget(tc.name, tc.args),
           touchedFiles: extractTouchedFilesFromArgs(tc.args),
-          inputText: stringifyCompact(tc.args, 24000),
+          inputText: stringifyCompact(tc.args),
           outputText: "",
           hasError: false,
           resultLineNumber: null,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], tc.callId),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], tc.callId),
           rawLineNumbers: [line.lineNumber],
         };
         toolStepByCallId.set(tc.callId, step);
@@ -304,7 +310,7 @@ export function parseOmpTranscript(
     if (role === "toolResult") {
       const callId = asString(msg.toolCallId) ?? id;
       const toolName = asString(msg.toolName) ?? "omp_tool";
-      const outputText = extractOmpContentText(msg.content) || stringifyCompact(msg.content, 24000);
+      const outputText = extractOmpContentText(msg.content) || stringifyCompact(msg.content);
       const isError = msg.isError === true;
 
       const existing = toolStepByCallId.get(callId);
@@ -313,7 +319,7 @@ export function parseOmpTranscript(
         existing.hasError = isError;
         existing.resultLineNumber = line.lineNumber;
         existing.rawLineNumbers.push(line.lineNumber);
-        existing.sourceSpan = spanFromLines(parsedLines, existing.rawLineNumbers, callId);
+        existing.sourceSpan = spanFromLines(lineIndex, existing.rawLineNumbers, callId);
       } else {
         draftItems.push({
           kind: "tool_step",
@@ -327,7 +333,7 @@ export function parseOmpTranscript(
           outputText,
           hasError: isError,
           resultLineNumber: line.lineNumber,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], callId),
           rawLineNumbers: [line.lineNumber],
         });
       }

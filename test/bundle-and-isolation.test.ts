@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import {
   inspectProgressiveContextBundle,
   materializeProgressiveContextBundle,
 } from "../src/bundle/progressive-context-bundle.ts";
+import { discoverLocalHarnessSessions, runCli } from "../src/cli/index.ts";
 import { buildSessionExtractionTrace } from "../src/core/timeline-and-projections.ts";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
@@ -133,17 +135,181 @@ test("3 级分层上下文包落盘、脱敏、inspect 往返与整包预算上�
     assert.equal(searchRes.ok, true);
     assert.ok((searchRes.matches?.length ?? 0) >= 1);
 
-    // 验证极小整包预算会优雅省略 Level 2 大文件
+    // 验证紧预算会优雅省略 Level 2 大文件且不留悬空 Read 指针，并严守磁盘真实总字节上限
     const tightDir = fs.mkdtempSync(path.join(os.tmpdir(), "dscc-tight-"));
     try {
+      const tightBudget = Math.max(4096, manifest.stats.totalBundleWrittenBytes - 150);
       const tightManifest = materializeProgressiveContextBundle(trace, tightDir, {
-        maxTotalBytes: 100,
+        maxTotalBytes: tightBudget,
       });
-      assert.equal(tightManifest.stats.omittedLevel2ItemCount, 2);
-      assert.equal(tightManifest.itemIndex[0]?.omittedDueToBundleBudget, true);
+      assert.ok(tightManifest.stats.omittedLevel2ItemCount >= 1);
+      assert.ok(tightManifest.stats.totalBundleWrittenBytes <= tightBudget);
+      const tightGroupMd = fs.readFileSync(path.join(tightDir, "groups", "ag-001.md"), "utf8");
+      assert.ok(tightGroupMd.includes("超预算省略"));
     } finally {
       fs.rmSync(tightDir, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("RVF 回归：落盘安全边界（拒绝未脱敏、清旧残留、路径穿越拦截、参数校验）、CLI 软链与 Codex UUID", () => {
+  const jsonl = [
+    {
+      type: "user",
+      uuid: "u1",
+      sessionId: "s-sec",
+      origin: { kind: "human" },
+      timestamp: "2026-12-10T05:00:00Z",
+      message: { role: "user", content: "检查 --redact 与安全边界" },
+    },
+    {
+      type: "assistant",
+      uuid: "a1",
+      timestamp: "2026-12-10T05:00:01Z",
+      message: { id: "m1", content: [{ type: "text", text: "已确认安全边界。" }] },
+    },
+  ]
+    .map((r) => JSON.stringify(r))
+    .join("\n");
+
+  const parsed = parseTranscriptWithAdapter(jsonl, "claude", "/tmp/s-sec.jsonl");
+  const unredactedTrace = buildSessionExtractionTrace(parsed, { redactSecrets: false });
+  const redactedTrace = buildSessionExtractionTrace(parsed, { redactSecrets: true });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dscc-rvf-sec-"));
+
+  try {
+    // F01: 落盘层禁止 redactSecrets=false
+    assert.throws(
+      () => materializeProgressiveContextBundle(unredactedTrace, path.join(tmpDir, "bad")),
+      /强制要求 redactSecrets=true/,
+    );
+
+    // F10 + FR03: 普通非包目录已有 groups/items 时拒绝误删；既有分层包目录覆写时仅清理 ag-*.md / item-*.txt
+    const foreignDir = path.join(tmpDir, "foreign-notes");
+    fs.mkdirSync(path.join(foreignDir, "items"), { recursive: true });
+    const foreignNote = path.join(foreignDir, "items", "my-note.txt");
+    fs.writeFileSync(foreignNote, "用户个人笔记，绝不能被误删", "utf8");
+    assert.throws(
+      () => materializeProgressiveContextBundle(redactedTrace, foreignDir),
+      /安全拒绝/,
+    );
+    assert.equal(fs.readFileSync(foreignNote, "utf8"), "用户个人笔记，绝不能被误删");
+
+    const bundleDir = path.join(tmpDir, "bundle");
+    materializeProgressiveContextBundle(redactedTrace, bundleDir);
+    fs.writeFileSync(path.join(bundleDir, "items", "item-999.txt"), "stale snapshot item", "utf8");
+    fs.writeFileSync(path.join(bundleDir, "items", "user-keep.txt"), "custom non-bundle file", "utf8");
+    materializeProgressiveContextBundle(redactedTrace, bundleDir);
+    assert.equal(fs.existsSync(path.join(bundleDir, "items", "item-999.txt")), false);
+    assert.equal(fs.existsSync(path.join(bundleDir, "items", "user-keep.txt")), true);
+
+    // FR06: 单条超大消息触发整包预算硬强制，实际磁盘写出总字节严格 <= maxTotalBytes 且 JSON 均合法
+    const megaBudget = 16 * 1024;
+    const megaJsonl = JSON.stringify({
+      type: "user",
+      uuid: "u-mega",
+      sessionId: "s-mega",
+      origin: { kind: "human" },
+      timestamp: "2026-12-10T05:00:00Z",
+      message: { role: "user", content: "超大上下文内容：".repeat(5000) },
+    });
+    const megaTrace = buildSessionExtractionTrace(
+      parseTranscriptWithAdapter(megaJsonl, "claude", "/tmp/mega.jsonl"),
+    );
+    const megaDir = path.join(tmpDir, "mega-bundle");
+    const megaManifest = materializeProgressiveContextBundle(megaTrace, megaDir, {
+      maxTotalBytes: megaBudget,
+    });
+    const walkSize = (dir: string): number => {
+      let sum = 0;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        sum += entry.isDirectory() ? walkSize(full) : fs.statSync(full).size;
+      }
+      return sum;
+    };
+    const actualDiskBytes = walkSize(megaDir);
+    assert.ok(actualDiskBytes <= megaBudget, `磁盘实际总字节 ${actualDiskBytes} 超出预算 ${megaBudget}`);
+    assert.ok(megaManifest.stats.totalBundleWrittenBytes <= megaBudget);
+    assert.doesNotThrow(() =>
+      JSON.parse(fs.readFileSync(path.join(megaDir, "01-intent-evidence.json"), "utf8")),
+    );
+
+    // F10: inspectProgressiveContextBundle 拦截 manifest 路径穿越与非法分页参数
+    const evilBundleDir = path.join(tmpDir, "evil-bundle");
+    materializeProgressiveContextBundle(redactedTrace, evilBundleDir);
+    const evilManifestPath = path.join(evilBundleDir, "manifest.json");
+    const evilManifest = JSON.parse(fs.readFileSync(evilManifestPath, "utf8"));
+    evilManifest.files.condensedContextPath = "../../etc/passwd";
+    fs.writeFileSync(evilManifestPath, JSON.stringify(evilManifest), "utf8");
+    const traversalRes = inspectProgressiveContextBundle(evilBundleDir, { mode: "condensed" });
+    assert.equal(traversalRes.ok, false);
+    assert.ok(traversalRes.error?.includes("越界路径"));
+
+    const badOffset = inspectProgressiveContextBundle(bundleDir, {
+      mode: "item",
+      itemId: "item-001",
+      offsetLines: -1,
+    });
+    assert.equal(badOffset.ok, false);
+
+    // F19 & F01 & FR13: CLI 参数校验、裸 --redact 开关、--flag=value、--search 放行 -- 前缀
+    const srcFile = path.join(tmpDir, "in.jsonl");
+    fs.writeFileSync(srcFile, jsonl, "utf8");
+    assert.equal(runCli(["materialize-bundle", "--input", srcFile, "--out-dir", path.join(tmpDir, "b2"), "--redact", "false"]), 2);
+    assert.equal(runCli(["extract", `--input=${srcFile}`, "--projection=markdown", "--redact"]), 0);
+    assert.equal(runCli(["extract", `--input=${srcFile}`, "--harness=invalid"]), 2);
+    assert.equal(runCli(["extract", `--input=${srcFile}`, "--projection=invalid"]), 2);
+    assert.equal(runCli(["extract", "--input", path.join(tmpDir, "not-exist.jsonl")]), 1);
+    assert.equal(runCli(["inspect-bundle", `--bundle-dir=${bundleDir}`, "--level=invalid"]), 2);
+    assert.equal(runCli(["inspect-bundle", `--bundle-dir=${bundleDir}`, "--search", "--redact"]), 0);
+
+    // F02 & FR12: 无需预先构建即可通过源码符号链接验证 CLI 入口；若 dist 产物已最新编译也一并验证
+    const srcCliPath = path.join(PACKAGE_ROOT, "src", "cli", "index.ts");
+    const srcSymlinkBin = path.join(tmpDir, "dscc-src-bin");
+    fs.symlinkSync(srcCliPath, srcSymlinkBin);
+    const srcCliStdout = execFileSync(
+      process.execPath,
+      [srcSymlinkBin, "extract", `--input=${srcFile}`, "--projection=intent", "--redact"],
+      { encoding: "utf8" },
+    );
+    const parsedSrcOut = JSON.parse(srcCliStdout);
+    assert.equal(parsedSrcOut.harness, "claude");
+    assert.equal(parsedSrcOut.signals.length, 1);
+
+    const distCliPath = path.join(PACKAGE_ROOT, "dist", "cli", "index.js");
+    if (
+      fs.existsSync(distCliPath) &&
+      fs.statSync(distCliPath).mtimeMs >= fs.statSync(srcCliPath).mtimeMs - 50
+    ) {
+      const distSymlinkBin = path.join(tmpDir, "deterministic-session-context");
+      fs.symlinkSync(distCliPath, distSymlinkBin);
+      const cliStdout = execFileSync(
+        process.execPath,
+        [distSymlinkBin, "extract", `--input=${srcFile}`, "--projection=intent"],
+        { encoding: "utf8" },
+      );
+      const parsedOut = JSON.parse(cliStdout);
+      assert.equal(parsedOut.harness, "claude");
+      assert.equal(parsedOut.signals.length, 1);
+    }
+
+    // F21: Codex discoverLocalHarnessSessions 提取末尾 UUID
+    const fakeHome = path.join(tmpDir, "fake-home");
+    const codexDir = path.join(fakeHome, ".codex", "sessions", "2026", "12", "10");
+    fs.mkdirSync(codexDir, { recursive: true });
+    const fakeUuid = "019a1234-5678-7abc-8def-1234567890ab";
+    fs.writeFileSync(
+      path.join(codexDir, `rollout-2026-12-10T10-00-00-${fakeUuid}.jsonl`),
+      '{"type":"session_meta","payload":{"id":"x"}}\n',
+      "utf8",
+    );
+    const discovered = discoverLocalHarnessSessions({ homeDir: fakeHome, limitPerHarness: 5 });
+    const codexHit = discovered.find((d) => d.harness === "codex");
+    assert.ok(codexHit);
+    assert.equal(codexHit.sessionIdHint, fakeUuid);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

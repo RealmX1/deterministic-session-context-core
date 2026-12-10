@@ -450,9 +450,13 @@ export interface StrictIntentEvidenceProjection {
   };
 }
 
-/** 现行 cline-kanban 4 类投影模拟（用于可视化前后对照，直观揭示旧口径遗漏）。 */
+/** 现行 cline-kanban 4 类投影模拟（严格对齐 read-task-session-intent-material.ts 四类，用于可视化前后对照）。 */
 export interface LegacyKanbanFourKindItem {
-  legacyKind: "user_prompt" | "structured_answer" | "plan_event" | "assistant_final";
+  legacyKind:
+    | "user_prompt"
+    | "agent_turn_final_response"
+    | "user_question"
+    | "user_question_answer";
   sourceItemId: string;
   startLine: number;
   endLine: number;

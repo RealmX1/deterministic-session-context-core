@@ -15,11 +15,13 @@ import type {
 import {
   asString,
   asTimestampIso,
+  buildParsedLineIndex,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  matchOptionLabelsFromAnswerText,
   parseRawJsonlLines,
   spanFromLines,
   splitKanbanWorkspacePreamble,
@@ -91,6 +93,107 @@ function extractQuestionsFromAskInput(input: unknown): StructuredDecisionQuestio
   return questions;
 }
 
+// Claude Code 2.1.330+ PTY bracketed paste 包装精确解包（仅用于 Claude 来源）。
+const CLAUDE_PASTED_OPEN_PREFIX = '<pasted_content id="';
+const CLAUDE_PASTED_OPEN_SUFFIX = '">\n';
+const CLAUDE_PASTED_ID_LENGTH = 4;
+const CLAUDE_PASTED_MAX_ABSORBED_NEWLINES = 2;
+
+function isClaudePastedId(candidate: string): boolean {
+  if (candidate.length !== CLAUDE_PASTED_ID_LENGTH) {
+    return false;
+  }
+  for (let i = 0; i < candidate.length; i += 1) {
+    const code = candidate.charCodeAt(i);
+    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function unwrapClaudeCodePastedContentWrappers(text: string): string {
+  if (!text.includes(CLAUDE_PASTED_OPEN_PREFIX)) {
+    return text;
+  }
+  const parts: string[] = [];
+  let hasBlock = false;
+  let consumedUntil = 0;
+  let searchFrom = 0;
+
+  for (;;) {
+    const openStart = text.indexOf(CLAUDE_PASTED_OPEN_PREFIX, searchFrom);
+    if (openStart === -1) {
+      break;
+    }
+    const idStart = openStart + CLAUDE_PASTED_OPEN_PREFIX.length;
+    const id = text.slice(idStart, idStart + CLAUDE_PASTED_ID_LENGTH);
+    if (
+      !isClaudePastedId(id) ||
+      !text.startsWith(CLAUDE_PASTED_OPEN_SUFFIX, idStart + CLAUDE_PASTED_ID_LENGTH)
+    ) {
+      searchFrom = idStart;
+      continue;
+    }
+    const bodyStart = idStart + CLAUDE_PASTED_ID_LENGTH + CLAUDE_PASTED_OPEN_SUFFIX.length;
+    const closeTag = `</pasted_content id="${id}">`;
+    const closeTagStart = text.indexOf(`\n${closeTag}`, bodyStart - 1) + 1;
+    if (closeTagStart === 0) {
+      break;
+    }
+
+    let blockStart = openStart;
+    for (
+      let absorbed = 0;
+      absorbed < CLAUDE_PASTED_MAX_ABSORBED_NEWLINES &&
+      blockStart > consumedUntil &&
+      text[blockStart - 1] === "\n";
+      absorbed += 1
+    ) {
+      blockStart -= 1;
+    }
+    if (blockStart > consumedUntil) {
+      parts.push(text.slice(consumedUntil, blockStart));
+    }
+
+    consumedUntil = closeTagStart + closeTag.length;
+    for (
+      let absorbed = 0;
+      absorbed < CLAUDE_PASTED_MAX_ABSORBED_NEWLINES && text[consumedUntil] === "\n";
+      absorbed += 1
+    ) {
+      consumedUntil += 1;
+    }
+
+    parts.push(text.slice(bodyStart, Math.max(bodyStart, closeTagStart - 1)));
+    hasBlock = true;
+    searchFrom = consumedUntil;
+  }
+
+  if (!hasBlock) {
+    return text;
+  }
+  if (consumedUntil < text.length) {
+    parts.push(text.slice(consumedUntil));
+  }
+  return parts.join("");
+}
+
+function extractInlineUserInstructionAfterRejection(resultText: string): string | null {
+  const patterns = [
+    /To tell you how to proceed, the user said:\s*([\s\S]+)$/i,
+    /the user said:\s*([\s\S]+)$/i,
+    /User provided feedback:\s*([\s\S]+)$/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(resultText);
+    if (m && m[1]?.trim()) {
+      return m[1].trim();
+    }
+  }
+  return null;
+}
+
 function extractUserTextFromClaudeRecord(record: Record<string, unknown>): string | null {
   const message = isRecord(record.message) ? record.message : null;
   if (!message) {
@@ -114,6 +217,8 @@ function extractUserTextFromClaudeRecord(record: Record<string, unknown>): strin
     return null;
   }
 
+  const unwrappedBase = unwrapClaudeCodePastedContentWrappers(baseText);
+
   // 解包 Claude Code 的 pastedContents 附件（若存在）
   if (isRecord(record.pastedContents)) {
     const extras: string[] = [];
@@ -125,10 +230,10 @@ function extractUserTextFromClaudeRecord(record: Record<string, unknown>): strin
       }
     }
     if (extras.length > 0) {
-      return `${baseText}\n\n${extras.join("\n\n")}`;
+      return `${unwrappedBase}\n\n${extras.join("\n\n")}`;
     }
   }
-  return baseText;
+  return unwrappedBase;
 }
 
 function isClaudeRecordHumanConversationAdvancing(record: Record<string, unknown>): boolean {
@@ -139,27 +244,33 @@ function isClaudeRecordHumanConversationAdvancing(record: Record<string, unknown
   if (type !== "user" || record.isMeta === true || record.isSidechain === true) {
     return false;
   }
+  const originKind = isRecord(record.origin) ? asString(record.origin.kind) : null;
+  if (originKind && originKind !== "human") {
+    return false;
+  }
   const text = extractUserTextFromClaudeRecord(record);
-  if (text === null) {
-    return true;
+  if (text === null || !text.trim()) {
+    // 纯 tool_result 或空内容不算推进人类对话
+    return false;
   }
   const declared = parseProgrammaticPromptInjectionProvenanceBlock(text);
   if (declared) {
     return (
-      declared.fields.intent_extraction_treatment === "user_authored_delivered_programmatically"
+      declared.fields.intent_extraction_treatment === "user_authored_delivered_programmatically" &&
+      isRealUserPrompt(declared.body)
     );
   }
   if (legacyProgrammaticInjectionMarkerIn(text)) {
     return false;
   }
-  return true;
+  return isRealUserPrompt(text);
 }
 
 function parseClaudeAskToolResult(
   questions: StructuredDecisionQuestion[],
   toolUseResult: unknown,
   toolResultText: string,
-): void {
+): boolean {
   const resultRec = isRecord(toolUseResult) ? toolUseResult : null;
   const answersObj = resultRec && isRecord(resultRec.answers) ? resultRec.answers : null;
   const annotationsObj =
@@ -173,36 +284,45 @@ function parseClaudeAskToolResult(
     }
   }
 
+  let hasStructuredAnswer = false;
   for (const q of questions) {
     const ansVal = answersObj?.[q.questionText];
     if (typeof ansVal === "string" && ansVal.trim()) {
+      hasStructuredAnswer = true;
       q.rawAnswerText = ansVal.trim();
       if (ansVal.trim().toLowerCase() !== "(notes only)") {
         if (q.multiSelect) {
-          q.selectedOptionLabels = ansVal
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean);
+          const matched = matchOptionLabelsFromAnswerText(ansVal, q.options, true);
+          q.selectedOptionLabels = matched.selectedLabels;
+          if (matched.freeTextRemainder && !q.freeTextNote) {
+            q.freeTextNote = matched.freeTextRemainder;
+          }
         } else {
           q.selectedOptionLabels = [ansVal.trim()];
         }
       }
     } else if (Array.isArray(ansVal)) {
       const list = ansVal.map((x) => String(x).trim()).filter(Boolean);
+      if (list.length > 0) {
+        hasStructuredAnswer = true;
+      }
       q.selectedOptionLabels = list;
       q.rawAnswerText = list.join(", ");
     }
 
     const ann = annotationsObj?.[q.questionText];
     if (isRecord(ann) && typeof ann.notes === "string" && ann.notes.trim()) {
-      q.freeTextNote = ann.notes.trim();
+      hasStructuredAnswer = true;
+      q.freeTextNote = q.freeTextNote ? `${q.freeTextNote}\n${ann.notes.trim()}` : ann.notes.trim();
     } else if (typeof ann === "string" && ann.trim()) {
-      q.freeTextNote = ann.trim();
+      hasStructuredAnswer = true;
+      q.freeTextNote = q.freeTextNote ? `${q.freeTextNote}\n${ann.trim()}` : ann.trim();
     }
   }
 
   // 兜底：若结构化 toolUseResult 缺失，从 toolResultText 提取自由说明
   if (
+    !hasStructuredAnswer &&
     questions.every((q) => q.selectedOptionLabels.length === 0 && !q.freeTextNote) &&
     toolResultText.trim()
   ) {
@@ -210,6 +330,7 @@ function parseClaudeAskToolResult(
       questions[0].rawAnswerText = toolResultText.trim();
     }
   }
+  return hasStructuredAnswer;
 }
 
 export function parseClaudeTranscript(
@@ -217,6 +338,11 @@ export function parseClaudeTranscript(
   sourceFile = "<memory.jsonl>",
 ): AdapterParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
+  const lineIndex = buildParsedLineIndex(parsedLines);
+  const lineNumberToParsedIdx = new Map<number, number>();
+  for (let idx = 0; idx < parsedLines.length; idx += 1) {
+    lineNumberToParsedIdx.set(parsedLines[idx]!.lineNumber, idx);
+  }
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
 
@@ -365,7 +491,7 @@ export function parseClaudeTranscript(
         text: rawRec.rawPreview,
         dispositionReason: "claude_sidechain_subagent",
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -383,7 +509,7 @@ export function parseClaudeTranscript(
         text: rawRec.rawPreview,
         dispositionReason: "claude_meta_record",
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -403,6 +529,9 @@ export function parseClaudeTranscript(
     }
 
     if (type === "assistant") {
+      // 只要主会话进入新的 assistant 输出，就清除待匹配的 plan 拒绝后续状态，防止跨轮误劫持
+      pendingPlanRejectionForFollowup.active = false;
+
       const content = message.content;
       if (typeof content === "string" && content.trim()) {
         const follow = findFollowingToolNamesForAssistantLine(i);
@@ -413,7 +542,7 @@ export function parseClaudeTranscript(
           nativePhase: null,
           accompaniedToolNames: follow.toolNames,
           precedesDecisionTool: follow.precedesDecision,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -425,6 +554,7 @@ export function parseClaudeTranscript(
       }
 
       const textParts: string[] = [];
+      const deferredToolSteps: AdapterDraftToolStep[] = [];
       for (const block of content) {
         if (!isRecord(block)) {
           continue;
@@ -438,7 +568,7 @@ export function parseClaudeTranscript(
               timestampIso: ts,
               summary: summarizeReasoningText(thinkingText),
               text: thinkingText,
-              sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${uuid}#thinking`),
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${uuid}#thinking`),
               rawLineNumbers: [line.lineNumber],
             });
           }
@@ -466,21 +596,22 @@ export function parseClaudeTranscript(
               toolKind: classifyToolKind(toolName),
               targetSummary: summarizeToolTarget(toolName, input),
               touchedFiles: extractTouchedFilesFromArgs(input),
-              inputText: stringifyCompact(input, 24000),
+              inputText: stringifyCompact(input),
               outputText: "",
               hasError: false,
               resultLineNumber: null,
-              sourceSpan: spanFromLines(parsedLines, [line.lineNumber], toolUseId),
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], toolUseId),
               rawLineNumbers: [line.lineNumber],
             };
             pending.toolStepDraft = step;
-            draftItems.push(step);
+            deferredToolSteps.push(step);
           }
 
           pendingToolUses.set(toolUseId, pending);
         }
       }
 
+      // 先落分析/回复文本再落同条伴随工具，确保 Level 0 叙述排在工具过程组之前
       if (textParts.length > 0) {
         const follow = findFollowingToolNamesForAssistantLine(i);
         draftItems.push({
@@ -490,9 +621,12 @@ export function parseClaudeTranscript(
           nativePhase: null,
           accompaniedToolNames: follow.toolNames,
           precedesDecisionTool: follow.precedesDecision,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
           rawLineNumbers: [line.lineNumber],
         });
+      }
+      for (const step of deferredToolSteps) {
+        draftItems.push(step);
       }
       continue;
     }
@@ -519,12 +653,17 @@ export function parseClaudeTranscript(
                   .map((part) => (isRecord(part) && typeof part.text === "string" ? part.text : ""))
                   .filter(Boolean)
                   .join("\n")
-              : stringifyCompact(tr.content, 24000);
+              : stringifyCompact(tr.content);
 
-        const isUserRejected =
-          toolDenialKind === "user-rejected" ||
-          resultText.includes("The user doesn't want to proceed with this tool use");
         const isPermissionRuleDenied = toolDenialKind === "permission-rule";
+        const isUserRejected =
+          !isPermissionRuleDenied &&
+          (toolDenialKind === "user-rejected" ||
+            toolUseResult === "User rejected tool use" ||
+            (isError &&
+              /^\s*(?:The user doesn't want to proceed with this tool use|User rejected tool use|Tool use rejected by user)/i.test(
+                resultText,
+              )));
 
         if (pending) {
           pending.resolved = true;
@@ -537,10 +676,19 @@ export function parseClaudeTranscript(
           pendingPlanRejectionForFollowup.active = false;
           const questions = extractQuestionsFromAskInput(pending?.input);
           let resolutionState: StructuredDecisionResolutionState = "answered";
+          let followupExcerpt: string | null = null;
           if (isUserRejected) {
             resolutionState = "user_rejected_without_answering";
+            followupExcerpt = extractInlineUserInstructionAfterRejection(resultText);
           } else {
-            parseClaudeAskToolResult(questions, toolUseResult, resultText);
+            const hasStructured = parseClaudeAskToolResult(questions, toolUseResult, resultText);
+            if (isError && !hasStructured) {
+              // 工具执行错误且无结构化回答，不能误标为已作答
+              for (const q of questions) {
+                q.rawAnswerText = null;
+              }
+              resolutionState = "abandoned_without_recorded_tool_result";
+            }
           }
           draftItems.push({
             kind: "structured_user_decision",
@@ -549,8 +697,8 @@ export function parseClaudeTranscript(
             toolCallId: toolUseId,
             questions,
             resolutionState,
-            followupPromptExcerpt: null,
-            sourceSpan: spanFromLines(parsedLines, spanLines, toolUseId ?? uuid),
+            followupPromptExcerpt: followupExcerpt,
+            sourceSpan: spanFromLines(lineIndex, spanLines, toolUseId ?? uuid),
             rawLineNumbers: spanLines,
           });
           continue;
@@ -564,6 +712,7 @@ export function parseClaudeTranscript(
           const planText = planFromResult ?? planFromInput;
 
           if (isUserRejected) {
+            const inlineInstruction = extractInlineUserInstructionAfterRejection(resultText);
             draftItems.push({
               kind: "plan_lifecycle_event",
               timestampIso: ts ?? pending?.timestampIso ?? null,
@@ -573,14 +722,32 @@ export function parseClaudeTranscript(
               planFilePath: filePath,
               approvalEvidence: resultText.slice(0, 300),
               followupInstructionText: null,
-              sourceSpan: spanFromLines(parsedLines, spanLines, toolUseId ?? uuid),
+              sourceSpan: spanFromLines(lineIndex, spanLines, toolUseId ?? uuid),
               rawLineNumbers: spanLines,
             });
-            pendingPlanRejectionForFollowup = { planCallId: toolUseId, active: true };
+            if (inlineInstruction) {
+              // 拒绝工具输出本身已携带用户内联修改意见，直接落档并关闭挂起状态
+              pendingPlanRejectionForFollowup = { planCallId: null, active: false };
+              draftItems.push({
+                kind: "plan_lifecycle_event",
+                timestampIso: ts ?? pending?.timestampIso ?? null,
+                stage: "rejected_followup",
+                toolCallId: toolUseId,
+                planText: null,
+                planFilePath: filePath,
+                approvalEvidence: null,
+                followupInstructionText: inlineInstruction,
+                sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${toolUseId ?? uuid}#inline-followup`),
+                rawLineNumbers: [line.lineNumber],
+              });
+            } else {
+              pendingPlanRejectionForFollowup = { planCallId: toolUseId, active: true };
+            }
           } else if (
-            resultText.includes("User has approved your plan") ||
-            planFromResult !== null ||
-            filePath !== null
+            !isError &&
+            (resultText.includes("User has approved your plan") ||
+              planFromResult !== null ||
+              filePath !== null)
           ) {
             pendingPlanRejectionForFollowup.active = false;
             draftItems.push({
@@ -592,7 +759,7 @@ export function parseClaudeTranscript(
               planFilePath: filePath,
               approvalEvidence: resultText.slice(0, 300),
               followupInstructionText: null,
-              sourceSpan: spanFromLines(parsedLines, spanLines, toolUseId ?? uuid),
+              sourceSpan: spanFromLines(lineIndex, spanLines, toolUseId ?? uuid),
               rawLineNumbers: spanLines,
             });
           } else {
@@ -606,14 +773,14 @@ export function parseClaudeTranscript(
               planFilePath: filePath,
               approvalEvidence: resultText.slice(0, 300),
               followupInstructionText: null,
-              sourceSpan: spanFromLines(parsedLines, spanLines, toolUseId ?? uuid),
+              sourceSpan: spanFromLines(lineIndex, spanLines, toolUseId ?? uuid),
               rawLineNumbers: spanLines,
             });
           }
           continue;
         }
 
-        // 普通工具被用户主动拒绝（排除 permission-rule 自动拦截）
+        // 普通工具被用户主动拒绝（排除 permission-rule 自动拦截与非 error 正常返回）
         if (isUserRejected && !isPermissionRuleDenied) {
           pendingPlanRejectionForFollowup.active = false;
           draftItems.push({
@@ -623,7 +790,7 @@ export function parseClaudeTranscript(
             toolName,
             toolInputSummary: pending ? summarizeToolTarget(toolName, pending.input) : null,
             rejectionText: resultText.trim(),
-            sourceSpan: spanFromLines(parsedLines, spanLines, toolUseId ?? uuid),
+            sourceSpan: spanFromLines(lineIndex, spanLines, toolUseId ?? uuid),
             rawLineNumbers: spanLines,
           });
         }
@@ -635,7 +802,7 @@ export function parseClaudeTranscript(
           pending.toolStepDraft.resultLineNumber = line.lineNumber;
           pending.toolStepDraft.rawLineNumbers.push(line.lineNumber);
           pending.toolStepDraft.sourceSpan = spanFromLines(
-            parsedLines,
+            lineIndex,
             pending.toolStepDraft.rawLineNumbers,
             pending.toolUseId,
           );
@@ -652,12 +819,17 @@ export function parseClaudeTranscript(
             outputText: resultText,
             hasError: isError,
             resultLineNumber: line.lineNumber,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], toolUseId ?? uuid),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], toolUseId ?? uuid),
             rawLineNumbers: [line.lineNumber],
           });
         }
       }
-      continue;
+
+      // 若同一 user 记录还伴随真实 text 块（如拒绝附注或混排消息），不丢弃继续处理
+      const trailingUserText = extractUserTextFromClaudeRecord(val);
+      if (!trailingUserText || !trailingUserText.trim()) {
+        continue;
+      }
     }
 
     // 普通用户消息
@@ -670,7 +842,6 @@ export function parseClaudeTranscript(
     const originKind = isRecord(val.origin) ? asString(val.origin.kind) : null;
     const promptSource = asString(val.promptSource);
     const declared = parseProgrammaticPromptInjectionProvenanceBlock(userText);
-    const bodyForCheck = declared ? declared.body : userText;
 
     if (originKind && originKind !== "human") {
       rawRec.disposition = "removed_noise_or_meta";
@@ -684,13 +855,13 @@ export function parseClaudeTranscript(
         text: userText,
         dispositionReason: `claude_non_human_origin:${originKind}`,
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
     }
 
-    if (!isRealUserPrompt(bodyForCheck)) {
+    if (!declared && !isRealUserPrompt(userText)) {
       rawRec.disposition = "removed_noise_or_meta";
       rawRec.dispositionReason = "claude_non_prompt_system_wrapper";
       rawRec.dispositionDetail = "本地命令包裹、系统提醒或非真实用户意图前缀";
@@ -698,11 +869,11 @@ export function parseClaudeTranscript(
         kind: "system_event",
         timestampIso: ts,
         systemKind: "system_wrapper",
-        summary: bodyForCheck.replace(/\s+/g, " ").slice(0, 90),
+        summary: userText.replace(/\s+/g, " ").slice(0, 90),
         text: userText,
         dispositionReason: "claude_non_prompt_system_wrapper",
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -718,7 +889,7 @@ export function parseClaudeTranscript(
         text: unwrapped.preamble,
         dispositionReason: "kanban_workspace_preamble_unwrapped",
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${uuid}#preamble`),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${uuid}#preamble`),
         rawLineNumbers: [line.lineNumber],
       });
     }
@@ -741,7 +912,7 @@ export function parseClaudeTranscript(
         planFilePath: null,
         approvalEvidence: null,
         followupInstructionText: finalText,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
     } else {
@@ -751,7 +922,7 @@ export function parseClaudeTranscript(
         text: finalText,
         rawTextBeforeUnwrap: unwrapped.preamble ? userText : undefined,
         promptSource,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], uuid),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
     }
@@ -765,7 +936,7 @@ export function parseClaudeTranscript(
     if (pending.toolName !== "AskUserQuestion" && pending.toolName !== "ExitPlanMode") {
       continue;
     }
-    const callIdx = parsedLines.findIndex((l) => l.lineNumber === pending.lineNumber);
+    const callIdx = lineNumberToParsedIdx.get(pending.lineNumber) ?? -1;
     let hasAdvancedAfter = false;
     let followupExcerpt: string | null = null;
     for (let k = callIdx + 1; k < parsedLines.length; k += 1) {
@@ -796,7 +967,7 @@ export function parseClaudeTranscript(
           ? "abandoned_without_recorded_tool_result"
           : "pending_or_no_answer_recorded",
         followupPromptExcerpt: followupExcerpt,
-        sourceSpan: spanFromLines(parsedLines, [pending.lineNumber], pending.toolUseId),
+        sourceSpan: spanFromLines(lineIndex, [pending.lineNumber], pending.toolUseId),
         rawLineNumbers: [pending.lineNumber],
       });
     } else {
@@ -810,7 +981,7 @@ export function parseClaudeTranscript(
         planFilePath: null,
         approvalEvidence: followupExcerpt,
         followupInstructionText: null,
-        sourceSpan: spanFromLines(parsedLines, [pending.lineNumber], pending.toolUseId),
+        sourceSpan: spanFromLines(lineIndex, [pending.lineNumber], pending.toolUseId),
         rawLineNumbers: [pending.lineNumber],
       });
     }

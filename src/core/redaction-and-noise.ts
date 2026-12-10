@@ -37,12 +37,13 @@ export function stableShortHashHex(input: string): string {
 interface RedactionRule {
   kind: string;
   pattern: RegExp;
-  valueGroupIndex?: number;
+  /** 若设置，表示使用 (whole, prefix, value) 保留前缀仅脱敏值捕获组，避免误替键名。 */
+  keepPrefixGroup?: boolean;
 }
 
 const REDACTION_RULES: readonly RedactionRule[] = [
   { kind: "anthropic-key", pattern: /sk-ant-[A-Za-z0-9._-]{12,}/g },
-  { kind: "openai-key", pattern: /sk-(?:proj-)?[A-Za-z0-9]{20,}/g },
+  { kind: "openai-key", pattern: /sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g },
   { kind: "github-token", pattern: /gh[pousr]_[A-Za-z0-9]{20,}/g },
   { kind: "aws-access-key-id", pattern: /\bAKIA[0-9A-Z]{16}\b/g },
   { kind: "google-api-key", pattern: /\bAIza[0-9A-Za-z._-]{30,}\b/g },
@@ -50,13 +51,21 @@ const REDACTION_RULES: readonly RedactionRule[] = [
   { kind: "jwt", pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
   { kind: "bearer-token", pattern: /\bbearer\s+[A-Za-z0-9._\-~+/]{16,}=*/gi },
   {
+    kind: "authorization-header",
+    pattern:
+      /((?:["']?)\bauthorization\b(?:["']?)\s*[:=]\s*["']?(?:basic|token|digest|apikey)\s+)([A-Za-z0-9._\-~+/=]{12,})/gi,
+    keepPrefixGroup: true,
+  },
+  {
     kind: "private-key-block",
     pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   },
   {
     kind: "labeled-secret-assignment",
-    pattern: /\b(?:api[_-]?key|access[_-]?token|secret|password|passwd|auth[_-]?token)\b\s*[:=]\s*["']?([A-Za-z0-9._\-/+]{12,})["']?/gi,
-    valueGroupIndex: 1,
+    // 同时匹配 `password: xxx`、`password=xxx` 与 JSON `"password": "xxx"`
+    pattern:
+      /((?:["']?)\b(?:api[_-]?key|access[_-]?token|secret|password|passwd|auth[_-]?token)\b(?:["']?)\s*[:=]\s*["']?)([A-Za-z0-9._\-/+]{12,})/gi,
+    keepPrefixGroup: true,
   },
 ];
 
@@ -72,10 +81,14 @@ export function redactSecrets(text: string): RedactionResult {
   const hits: string[] = [];
   let redacted = text;
   for (const rule of REDACTION_RULES) {
-    if (rule.valueGroupIndex !== undefined) {
-      redacted = redacted.replace(rule.pattern, (whole: string, value: string) => {
+    if (rule.keepPrefixGroup) {
+      redacted = redacted.replace(rule.pattern, (_whole: string, prefix: string, value: string) => {
+        // 避免对已脱敏占位符重复命中
+        if (value.startsWith("[REDACTED:")) {
+          return `${prefix}${value}`;
+        }
         hits.push(rule.kind);
-        return whole.replace(value, `[REDACTED:${rule.kind}]`);
+        return `${prefix}[REDACTED:${rule.kind}]`;
       });
     } else {
       redacted = redacted.replace(rule.pattern, () => {
@@ -170,28 +183,65 @@ export function intentExtractionTreatmentOfDeclaredInjection(
 }
 
 export const LEGACY_PROGRAMMATIC_INJECTION_TEXT_MARKERS: ReadonlyArray<
-  readonly [markerName: string, literal: string]
+  readonly [markerName: string, literal: string, pattern: RegExp]
 > = [
-  ["rvf_decision_point_banner_delivered_by_kanban", "REVIEW-VALIDATE-FIX 发起决策点"],
-  ["rvf_kanban_followup_trigger", "RVF_KANBAN_FOLLOWUP_TRIGGER"],
-  ["rvf_dispatch_token_injection", "RVF_DISPATCH=token="],
-  ["kanban_main_session_handover_report", "KANBAN_MAIN_SESSION_HANDOVER_REPORT:"],
+  [
+    "rvf_decision_point_banner_delivered_by_kanban",
+    "REVIEW-VALIDATE-FIX 发起决策点",
+    /(?:^|\n)\s*=*\s*REVIEW-VALIDATE-FIX 发起决策点/,
+  ],
+  [
+    "rvf_kanban_followup_trigger",
+    "RVF_KANBAN_FOLLOWUP_TRIGGER",
+    /(?:^|\n)\s*RVF_KANBAN_FOLLOWUP_TRIGGER(?:\b|[:=])/,
+  ],
+  [
+    "rvf_dispatch_token_injection",
+    "RVF_DISPATCH=token=",
+    /(?:^|\n)\s*RVF_DISPATCH=token=\S+/,
+  ],
+  [
+    "kanban_main_session_handover_report",
+    "KANBAN_MAIN_SESSION_HANDOVER_REPORT:",
+    /(?:^|\n)\s*KANBAN_MAIN_SESSION_HANDOVER_REPORT:/,
+  ],
 ];
 
 export function legacyProgrammaticInjectionMarkerIn(text: string): string | null {
   const body = text || "";
-  for (const [markerName, literal] of LEGACY_PROGRAMMATIC_INJECTION_TEXT_MARKERS) {
-    if (body.includes(literal)) {
+  for (const [markerName, _literal, pattern] of LEGACY_PROGRAMMATIC_INJECTION_TEXT_MARKERS) {
+    if (pattern.test(body)) {
       return markerName;
     }
   }
   return null;
 }
 
-// ---------------- 真实用户 Prompt 与归一化（与 monthly-deck 同口径） ----------------
+// ---------------- 真实用户 Prompt 与归一化（精确识别系统包装，不误杀真实 XML/HTML 开头） ----------------
 
 const NON_PROMPT_PREFIXES_RAW = ["# AGENTS.md instructions for", "# AGENTS.md instructions"];
-const NON_PROMPT_PREFIXES_LOWER = ["<", "caveat:", "[request interrupted"];
+const NON_PROMPT_PREFIXES_LOWER = ["caveat:", "[request interrupted"];
+const KNOWN_SYSTEM_XML_OPEN_TAG_PREFIXES: readonly string[] = [
+  "<system-reminder",
+  "<system_message",
+  "<task-notification",
+  "<local-command-",
+  "<command-name",
+  "<command-message",
+  "<command-stdout",
+  "<command-args",
+  "<environment_context",
+  "<user_instructions",
+  "<permissions instructions",
+  "<collaboration_mode",
+  "<app-context",
+  "<recommended_plugins",
+  "<hook_prompt",
+  "<bash-input",
+  "<bash-stdout",
+  "<bash-stderr",
+  "<turn_aborted",
+];
 const NON_PROMPT_HEAD_MARKERS = ["local-command", "command-name", "system-reminder"];
 
 export function isRealUserPrompt(text: string): boolean {
@@ -210,6 +260,11 @@ export function isRealUserPrompt(text: string): boolean {
       return false;
     }
   }
+  for (const tagPrefix of KNOWN_SYSTEM_XML_OPEN_TAG_PREFIXES) {
+    if (lower.startsWith(tagPrefix)) {
+      return false;
+    }
+  }
   const head = lower.slice(0, 60);
   for (const mark of NON_PROMPT_HEAD_MARKERS) {
     if (head.includes(mark)) {
@@ -221,6 +276,16 @@ export function isRealUserPrompt(text: string): boolean {
 
 export function normalizePromptForDedup(text: string): string {
   return (text || "").trim().toLowerCase().replace(/\s+/g, " ").slice(0, 200);
+}
+
+/** 完整空白归一化（不截断 200 字符），用于精确匹配。 */
+export function normalizePromptFullForExactMatch(text: string): string {
+  return (text || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** 保留大小写与完整正文的精确归一化，专用于同会话双写 envelope 回显抵消，不误删大小写不同的真实输入。 */
+export function normalizePromptExactCaseForEnvelopeDedup(text: string): string {
+  return (text || "").replace(/\r\n/g, "\n").trim();
 }
 
 // ---------------- 语言感知内容单元计数与纯确认词白名单 ----------------
@@ -437,8 +502,8 @@ export function detectForkedTranscriptDuplicates(
       continue;
     }
     const ordered = [...group].sort((a, b) => {
-      const ta = a.timestampIso ?? "";
-      const tb = b.timestampIso ?? "";
+      const ta = a.timestampIso?.trim() || "\uffff";
+      const tb = b.timestampIso?.trim() || "\uffff";
       if (ta !== tb) {
         return ta < tb ? -1 : 1;
       }
@@ -488,7 +553,9 @@ export function detectForkedTranscriptDuplicates(
         : 0;
       if (
         batchCount >= MINIMUM_REPLAYED_HISTORY_BATCH_COPY_COUNT &&
-        (earliest.timestampIso ?? "") < (duplicate.timestampIso ?? "")
+        Boolean(earliest.timestampIso) &&
+        Boolean(duplicate.timestampIso) &&
+        earliest.timestampIso! < duplicate.timestampIso!
       ) {
         anchor = "copy_written_in_one_second_history_replay_batch";
       }

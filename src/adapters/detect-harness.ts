@@ -11,6 +11,18 @@ import { parseOmpTranscript } from "./omp-adapter.ts";
 import { asString, isRecord, parseRawJsonlLines } from "./shared-utils.ts";
 import type { AdapterParseOutput } from "./types.ts";
 
+export const VALID_HARNESS_KINDS: readonly HarnessKind[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "kimi",
+  "omp",
+];
+
+export function isValidHarnessKind(value: string): value is HarnessKind {
+  return (VALID_HARNESS_KINDS as readonly string[]).includes(value);
+}
+
 export function detectHarnessFromJsonl(
   jsonlText: string,
   sourceFileHint?: string,
@@ -127,5 +139,9 @@ export function parseTranscriptWithAdapter(
       return parseKimiTranscript(jsonlText, sourceFile);
     case "omp":
       return parseOmpTranscript(jsonlText, sourceFile);
+    default:
+      throw new Error(
+        `不支持的 harness 类型: ${String(resolved)}（允许值: auto, ${VALID_HARNESS_KINDS.join(", ")}）`,
+      );
   }
 }

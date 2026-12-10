@@ -6,7 +6,7 @@
 
 import {
   isRealUserPrompt,
-  normalizePromptForDedup,
+  normalizePromptExactCaseForEnvelopeDedup,
   parseProgrammaticPromptInjectionProvenanceBlock,
 } from "../core/redaction-and-noise.ts";
 import type {
@@ -17,11 +17,13 @@ import type {
 import {
   asString,
   asTimestampIso,
+  buildParsedLineIndex,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  matchOptionLabelsFromAnswerText,
   parseRawJsonlLines,
   spanFromLines,
   splitKanbanWorkspacePreamble,
@@ -123,17 +125,33 @@ function parseCodexQuestions(argsObj: Record<string, unknown> | null): Structure
 function applyCodexRequestUserInputOutput(
   questions: StructuredDecisionQuestion[],
   outputRaw: unknown,
-): void {
+): { outcome: "answered" | "rejected" | "error_or_empty" } {
   const parsed = safeParseJsonObject(outputRaw);
   const answersMap = parsed && isRecord(parsed.answers) ? parsed.answers : null;
+
   if (!answersMap) {
-    const text = stringifyCompact(outputRaw, 4000).trim();
-    if (text && questions[0]) {
-      questions[0].rawAnswerText = text;
+    const rawStr = typeof outputRaw === "string" ? outputRaw.trim() : stringifyCompact(outputRaw, 4000).trim();
+    if (!rawStr) {
+      return { outcome: "error_or_empty" };
     }
-    return;
+    // 识别显式取消/拒绝
+    if (
+      /user\s+(?:rejected|cancelled|canceled|declined|dismissed)/i.test(rawStr) ||
+      (parsed &&
+        (parsed.cancelled === true ||
+          parsed.canceled === true ||
+          parsed.rejected === true ||
+          asString(parsed.status) === "cancelled" ||
+          asString(parsed.status) === "rejected"))
+    ) {
+      return { outcome: "rejected" };
+    }
+    // Codex request_user_input 正常协议必定返回含 answers 映射的 JSON 对象；
+    // 损坏 JSON、空数组或非结构化工具模式提示不得猜成 answered 提升为高置信用户意图。
+    return { outcome: "error_or_empty" };
   }
 
+  let anyAnswered = false;
   for (const q of questions) {
     const entry = answersMap[q.id] ?? answersMap[q.questionText];
     if (isRecord(entry)) {
@@ -150,23 +168,111 @@ function applyCodexRequestUserInputOutput(
           }
         }
         q.selectedOptionLabels = selected;
-        q.rawAnswerText = rawList.join(", ");
+        if (rawList.length > 0) {
+          q.rawAnswerText = rawList.join(", ");
+          anyAnswered = true;
+        }
         if (inlineNotes.length > 0 && !q.freeTextNote) {
           q.freeTextNote = inlineNotes.join("\n");
+          anyAnswered = true;
         }
       } else if (typeof entry.answer === "string" && entry.answer.trim()) {
-        q.selectedOptionLabels = [entry.answer.trim()];
-        q.rawAnswerText = entry.answer.trim();
+        const ans = entry.answer.trim();
+        q.rawAnswerText = ans;
+        anyAnswered = true;
+        if (q.multiSelect) {
+          const matched = matchOptionLabelsFromAnswerText(ans, q.options, true);
+          q.selectedOptionLabels = matched.selectedLabels;
+          if (matched.freeTextRemainder && !q.freeTextNote) {
+            q.freeTextNote = matched.freeTextRemainder;
+          }
+        } else {
+          q.selectedOptionLabels = [ans];
+        }
       }
       const note = asString(entry.user_note) ?? asString(entry.note);
       if (note && note.trim()) {
-        q.freeTextNote = note.trim();
+        q.freeTextNote = q.freeTextNote ? `${q.freeTextNote}\n${note.trim()}` : note.trim();
+        anyAnswered = true;
       }
     } else if (typeof entry === "string" && entry.trim()) {
-      q.selectedOptionLabels = [entry.trim()];
-      q.rawAnswerText = entry.trim();
+      const ans = entry.trim();
+      q.rawAnswerText = ans;
+      anyAnswered = true;
+      if (q.multiSelect) {
+        const matched = matchOptionLabelsFromAnswerText(ans, q.options, true);
+        q.selectedOptionLabels = matched.selectedLabels;
+        if (matched.freeTextRemainder && !q.freeTextNote) {
+          q.freeTextNote = matched.freeTextRemainder;
+        }
+      } else {
+        q.selectedOptionLabels = [ans];
+      }
     }
   }
+  return { outcome: anyAnswered ? "answered" : "error_or_empty" };
+}
+
+function isCodexToolOutputError(toolKind: string, outputRaw: unknown, outputText: string): boolean {
+  const parsed = safeParseJsonObject(outputRaw);
+  if (parsed) {
+    if (
+      parsed.is_error === true ||
+      parsed.isError === true ||
+      asString(parsed.status) === "error" ||
+      asString(parsed.status) === "failed" ||
+      (typeof parsed.exit_code === "number" && parsed.exit_code !== 0) ||
+      (typeof parsed.exitCode === "number" && parsed.exitCode !== 0)
+    ) {
+      return true;
+    }
+    const meta = isRecord(parsed.metadata) ? parsed.metadata : null;
+    if (meta && typeof meta.exit_code === "number" && meta.exit_code !== 0) {
+      return true;
+    }
+  }
+  // 启发式文本错误仅限命令执行类工具，避免误伤 read/grep 返回的源码正文
+  if (toolKind === "command") {
+    return /^(?:Process exited with code|Command exited with code|Exit code:)\s*[1-9]/im.test(
+      outputText,
+    );
+  }
+  return false;
+}
+
+function isCodexLineHumanConversationAdvancing(val: Record<string, unknown>): boolean {
+  const outerType = asString(val.type);
+  const payload = isRecord(val.payload) ? val.payload : null;
+  const payloadType = payload ? asString(payload.type) : null;
+  if (outerType === "event_msg" && payload) {
+    if (payloadType === "user_message") {
+      const msg = asString(payload.message) ?? "";
+      return isRealCodexUserText(msg);
+    }
+    if (payloadType === "agent_message") {
+      return Boolean((asString(payload.message) ?? "").trim());
+    }
+    return false;
+  }
+  if (outerType === "response_item" && payload && payloadType === "message") {
+    const role = asString(payload.role);
+    const content = Array.isArray(payload.content) ? payload.content : [];
+    const text = content
+      .map((c) => (isRecord(c) && typeof c.text === "string" ? c.text : ""))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+    if (!text) {
+      return false;
+    }
+    if (role === "assistant") {
+      return true;
+    }
+    if (role === "user") {
+      return isRealCodexUserText(text);
+    }
+  }
+  return false;
 }
 
 interface PendingCodexCall {
@@ -185,6 +291,7 @@ export function parseCodexTranscript(
   sourceFile = "<memory.jsonl>",
 ): AdapterParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
+  const lineIndex = buildParsedLineIndex(parsedLines);
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
 
@@ -221,7 +328,7 @@ export function parseCodexTranscript(
     } else if (outerType === "event_msg" && payloadType === "user_message" && payload) {
       const msg = asString(payload.message);
       if (msg && isRealCodexUserText(msg)) {
-        const key = normalizePromptForDedup(msg);
+        const key = normalizePromptExactCaseForEnvelopeDedup(msg);
         eventUserMsgQuota.set(key, (eventUserMsgQuota.get(key) ?? 0) + 1);
       }
     } else if (
@@ -237,7 +344,7 @@ export function parseCodexTranscript(
         .join("\n")
         .trim();
       if (text) {
-        const key = normalizePromptForDedup(text);
+        const key = normalizePromptExactCaseForEnvelopeDedup(text);
         responseAssistantQuota.set(key, (responseAssistantQuota.get(key) ?? 0) + 1);
       }
     }
@@ -291,6 +398,15 @@ export function parseCodexTranscript(
     };
   };
 
+  const hasLaterHumanAdvancing = (afterLineNumber: number): boolean => {
+    for (const l of parsedLines) {
+      if (l.lineNumber > afterLineNumber && l.value && isCodexLineHumanConversationAdvancing(l.value)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   for (let i = 0; i < parsedLines.length; i += 1) {
     const line = parsedLines[i]!;
     const val = line.value;
@@ -323,7 +439,7 @@ export function parseCodexTranscript(
         text: rawRec.rawPreview,
         dispositionReason: "codex_compaction_boundary",
         isDuplicateEnvelope: false,
-        sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
         rawLineNumbers: [line.lineNumber],
       });
       continue;
@@ -348,7 +464,7 @@ export function parseCodexTranscript(
             text: unwrapped.preamble,
             dispositionReason: "kanban_workspace_preamble_unwrapped",
             isDuplicateEnvelope: false,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#preamble`),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#preamble`),
             rawLineNumbers: [line.lineNumber],
           });
         }
@@ -358,7 +474,7 @@ export function parseCodexTranscript(
           text: unwrapped.taskBody,
           rawTextBeforeUnwrap: unwrapped.preamble ? msg : undefined,
           promptSource: "codex_event_user_message",
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -370,7 +486,7 @@ export function parseCodexTranscript(
           rawRec.dispositionReason = "codex_empty_agent_message";
           continue;
         }
-        const key = normalizePromptForDedup(msg);
+        const key = normalizePromptExactCaseForEnvelopeDedup(msg);
         const quota = responseAssistantQuota.get(key) ?? 0;
         if (quota > 0) {
           responseAssistantQuota.set(key, quota - 1);
@@ -385,7 +501,7 @@ export function parseCodexTranscript(
             text: msg.slice(0, 300),
             dispositionReason: "codex_duplicate_agent_message_envelope",
             isDuplicateEnvelope: true,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
           });
           continue;
@@ -398,7 +514,7 @@ export function parseCodexTranscript(
           nativePhase: asString(payload.phase),
           accompaniedToolNames: look.names,
           precedesDecisionTool: look.precedesDecision,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -412,7 +528,7 @@ export function parseCodexTranscript(
             timestampIso: ts,
             summary: summarizeReasoningText(text),
             text,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
           });
         }
@@ -449,7 +565,7 @@ export function parseCodexTranscript(
             continue;
           }
           const combined = realBlocks.join("\n\n");
-          const key = normalizePromptForDedup(combined);
+          const key = normalizePromptExactCaseForEnvelopeDedup(combined);
           const quota = eventUserMsgQuota.get(key) ?? 0;
           if (quota > 0) {
             eventUserMsgQuota.set(key, quota - 1);
@@ -464,7 +580,7 @@ export function parseCodexTranscript(
               text: combined.slice(0, 300),
               dispositionReason: "codex_duplicate_user_response_item_echo",
               isDuplicateEnvelope: true,
-              sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
               rawLineNumbers: [line.lineNumber],
             });
             continue;
@@ -479,7 +595,7 @@ export function parseCodexTranscript(
               text: unwrapped.preamble,
               dispositionReason: "kanban_workspace_preamble_unwrapped",
               isDuplicateEnvelope: false,
-              sourceSpan: spanFromLines(parsedLines, [line.lineNumber], `${locator}#preamble`),
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${locator}#preamble`),
               rawLineNumbers: [line.lineNumber],
             });
           }
@@ -489,7 +605,7 @@ export function parseCodexTranscript(
             text: unwrapped.taskBody,
             rawTextBeforeUnwrap: unwrapped.preamble ? combined : undefined,
             promptSource: "codex_response_item_user",
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], locator),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
           });
           continue;
@@ -510,7 +626,7 @@ export function parseCodexTranscript(
             nativePhase,
             accompaniedToolNames: look.names,
             precedesDecisionTool: look.precedesDecision,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], asString(payload.id) ?? locator),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], asString(payload.id) ?? locator),
             rawLineNumbers: [line.lineNumber],
           });
           continue;
@@ -529,7 +645,7 @@ export function parseCodexTranscript(
           timestampIso: ts,
           summary: summarizeReasoningText(text),
           text,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], asString(payload.id) ?? locator),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], asString(payload.id) ?? locator),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -540,7 +656,7 @@ export function parseCodexTranscript(
         const toolName = asString(payload.name) ?? "unknown_tool";
         const rawArgs = payload.arguments ?? payload.input ?? "";
         const argsObj = safeParseJsonObject(rawArgs);
-        const rawArgsText = stringifyCompact(argsObj ?? rawArgs, 24000);
+        const rawArgsText = stringifyCompact(argsObj ?? rawArgs);
 
         const pending: PendingCodexCall = {
           callId,
@@ -565,7 +681,7 @@ export function parseCodexTranscript(
             outputText: "",
             hasError: false,
             resultLineNumber: null,
-            sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], callId),
             rawLineNumbers: [line.lineNumber],
           };
           pending.toolStepDraft = step;
@@ -580,23 +696,33 @@ export function parseCodexTranscript(
         const callId = asString(payload.call_id) ?? locator;
         const pending = pendingCalls.get(callId);
         const outputRaw = payload.output;
-        const outputText = stringifyCompact(outputRaw, 24000);
+        const outputText = stringifyCompact(outputRaw);
 
         if (pending) {
           pending.resolved = true;
           const spanLines = [pending.lineNumber, line.lineNumber];
           if (pending.toolName === "request_user_input") {
             const questions = parseCodexQuestions(pending.argsObj);
-            applyCodexRequestUserInputOutput(questions, outputRaw);
+            const applied = applyCodexRequestUserInputOutput(questions, outputRaw);
+            let resolutionState: StructuredDecisionResolutionState;
+            if (applied.outcome === "answered") {
+              resolutionState = "answered";
+            } else if (applied.outcome === "rejected") {
+              resolutionState = "user_rejected_without_answering";
+            } else {
+              resolutionState = hasLaterHumanAdvancing(line.lineNumber)
+                ? "abandoned_without_recorded_tool_result"
+                : "pending_or_no_answer_recorded";
+            }
             draftItems.push({
               kind: "structured_user_decision",
               timestampIso: ts ?? pending.timestampIso,
               decisionToolName: "request_user_input",
               toolCallId: callId,
               questions,
-              resolutionState: "answered",
+              resolutionState,
               followupPromptExcerpt: null,
-              sourceSpan: spanFromLines(parsedLines, spanLines, callId),
+              sourceSpan: spanFromLines(lineIndex, spanLines, callId),
               rawLineNumbers: spanLines,
             });
             continue;
@@ -604,11 +730,14 @@ export function parseCodexTranscript(
           if (pending.toolStepDraft) {
             pending.toolStepDraft.outputText = outputText;
             pending.toolStepDraft.resultLineNumber = line.lineNumber;
-            pending.toolStepDraft.hasError =
-              /exit code:\s*[1-9]|"status"\s*:\s*"error"|command failed/i.test(outputText);
+            pending.toolStepDraft.hasError = isCodexToolOutputError(
+              pending.toolStepDraft.toolKind,
+              outputRaw,
+              outputText,
+            );
             pending.toolStepDraft.rawLineNumbers.push(line.lineNumber);
             pending.toolStepDraft.sourceSpan = spanFromLines(
-              parsedLines,
+              lineIndex,
               pending.toolStepDraft.rawLineNumbers,
               callId,
             );
@@ -628,7 +757,7 @@ export function parseCodexTranscript(
           outputText,
           hasError: false,
           resultLineNumber: line.lineNumber,
-          sourceSpan: spanFromLines(parsedLines, [line.lineNumber], callId),
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], callId),
           rawLineNumbers: [line.lineNumber],
         });
         continue;
@@ -650,8 +779,9 @@ export function parseCodexTranscript(
       continue;
     }
     const questions = parseCodexQuestions(pending.argsObj);
-    const hasLaterLine = parsedLines.some((l) => l.lineNumber > pending.lineNumber);
-    const resolutionState: StructuredDecisionResolutionState = hasLaterLine
+    const resolutionState: StructuredDecisionResolutionState = hasLaterHumanAdvancing(
+      pending.lineNumber,
+    )
       ? "abandoned_without_recorded_tool_result"
       : "pending_or_no_answer_recorded";
     draftItems.push({
@@ -662,7 +792,7 @@ export function parseCodexTranscript(
       questions,
       resolutionState,
       followupPromptExcerpt: null,
-      sourceSpan: spanFromLines(parsedLines, [pending.lineNumber], pending.callId),
+      sourceSpan: spanFromLines(lineIndex, [pending.lineNumber], pending.callId),
       rawLineNumbers: [pending.lineNumber],
     });
   }
