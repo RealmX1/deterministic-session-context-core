@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractAntigravitySessionIdFromPath } from "../adapters/antigravity-adapter.ts";
 import {
   VALID_HARNESS_KINDS,
   isValidHarnessKind,
@@ -152,13 +153,71 @@ function collectFilesRecursively(
   return out;
 }
 
+const SAFE_ANTIGRAVITY_SESSION_ID_RE =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{8,128})$/i;
+
+/**
+ * PR-2 精准定位 Antigravity native transcript：
+ * 校验 sessionId 防路径穿越，依次在 searchRoots（如 ~/.gemini/antigravity-cli/brain 与
+ * antigravity-brain/）下查找 <root>/<sessionId>/.system_generated/logs/transcript_full.jsonl，
+ * 缺失时退回 transcript.jsonl，杜绝 path.includes(id) 误匹配。
+ */
+export function resolveAntigravityNativeTranscriptPath(
+  sessionId: string,
+  searchRoots: readonly string[],
+): string | null {
+  const trimmed = sessionId.trim();
+  if (!trimmed || !SAFE_ANTIGRAVITY_SESSION_ID_RE.test(trimmed)) {
+    return null;
+  }
+  for (const rawRoot of searchRoots) {
+    if (!rawRoot) continue;
+    const rootAbs = path.resolve(rawRoot);
+    const logsDir = path.join(rootAbs, trimmed, ".system_generated", "logs");
+    const fullPath = path.join(logsDir, "transcript_full.jsonl");
+    if (fs.existsSync(fullPath)) {
+      return fullPath;
+    }
+    const compactPath = path.join(logsDir, "transcript.jsonl");
+    if (fs.existsSync(compactPath)) {
+      return compactPath;
+    }
+  }
+  return null;
+}
+
 export function discoverLocalHarnessSessions(options?: {
   homeDir?: string;
   limitPerHarness?: number;
+  extraAntigravityBrainDirs?: readonly string[];
 }): DiscoveredLocalSession[] {
   const home = options?.homeDir ?? os.homedir();
   const limit = options?.limitPerHarness ?? 10;
   const lookup = buildKanbanSessionLookupIndex(home);
+
+  const antigravitySearchRoots = [
+    path.join(home, ".gemini", "antigravity-cli", "brain"),
+    path.join(home, ".gemini", "antigravity-cli", "antigravity-brain"),
+    ...(options?.extraAntigravityBrainDirs ?? []),
+  ];
+  const antigravityFullFiles = antigravitySearchRoots.flatMap((rootDir) =>
+    collectFilesRecursively(
+      rootDir,
+      (p) => p.endsWith(`${path.sep}.system_generated${path.sep}logs${path.sep}transcript_full.jsonl`),
+      4,
+    ),
+  );
+  const antigravityFullDirs = new Set(antigravityFullFiles.map((p) => path.dirname(p)));
+  const antigravityFallbackFiles = antigravitySearchRoots.flatMap((rootDir) =>
+    collectFilesRecursively(
+      rootDir,
+      (p) =>
+        p.endsWith(`${path.sep}.system_generated${path.sep}logs${path.sep}transcript.jsonl`) &&
+        !antigravityFullDirs.has(path.dirname(p)),
+      4,
+    ),
+  );
+  const antigravityCandidates = [...new Set([...antigravityFullFiles, ...antigravityFallbackFiles])];
 
   const candidatesByHarness: Record<HarnessKind, string[]> = {
     claude: collectFilesRecursively(
@@ -183,11 +242,7 @@ export function discoverLocalHarnessSessions(options?: {
         6,
       ),
     ],
-    antigravity: collectFilesRecursively(
-      path.join(home, ".gemini", "antigravity-cli", "brain"),
-      (p) => p.endsWith(`${path.sep}.system_generated${path.sep}logs${path.sep}transcript_full.jsonl`),
-      4,
-    ),
+    antigravity: antigravityCandidates,
     kimi: collectFilesRecursively(
       path.join(home, ".kimi-code", "sessions"),
       (p) => p.endsWith(`${path.sep}agents${path.sep}main${path.sep}wire.jsonl`),
@@ -220,8 +275,8 @@ export function discoverLocalHarnessSessions(options?: {
     for (const item of withStat) {
       let sessionIdHint = path.basename(item.filePath, ".jsonl");
       if (harness === "antigravity") {
-        const m = /\/brain\/([^/]+)\//.exec(item.filePath);
-        if (m) sessionIdHint = m[1]!;
+        const extracted = extractAntigravitySessionIdFromPath(item.filePath);
+        if (extracted) sessionIdHint = extracted;
       } else if (harness === "kimi") {
         const m = /session_([^/]+)\//.exec(item.filePath);
         if (m) sessionIdHint = m[1]!;

@@ -1,16 +1,24 @@
 /**
- * Antigravity CLI transcript_full.jsonl / transcript.jsonl 纯函数适配器（零 node:* 依赖）。
- * 重点解决：
- *  - <USER_REQUEST> 解包与尾部 <ADDITIONAL_METADATA> / <CONTEXT_SUMMARY> 剥离；
- *  - PLANNER_RESPONSE.tool_calls 中 ask_question 与紧随 GENERIC（A1:/A2: 回答）聚合为一等公民问答卡；
- *  - 其余 tool_calls 与 GENERIC 工具输出按顺序配对；
- *  - thinking 抽离为 reasoning_block，CHECKPOINT / SYSTEM_MESSAGE / ERROR_MESSAGE 精确留档。
+ * Antigravity CLI 双协议纯函数适配器（零 node:* 依赖）：
+ *  1. `antigravity.native.v1`（transcript_full.jsonl / transcript.jsonl）
+ *     - 支持 /brain/<uuid>/ 与 /antigravity-brain/<uuid>/ 路径恢复 sessionId；
+ *     - <USER_REQUEST> 解包与尾部 <ADDITIONAL_METADATA> / <CONTEXT_SUMMARY> 剥离；
+ *     - PLANNER_RESPONSE.tool_calls 中 ask_question 与紧随 GENERIC（A1:/A2: 回答）聚合为一等公民问答卡；
+ *     - 保留 GENERIC step_index 与原始状态（DONE/ERROR/CANCELED/RUNNING）供双源融合校验。
+ *  2. `antigravity.stream-json.v1`（headless stream-json stdout）
+ *     - 解析 init / step_update / result；
+ *     - 实现确定性 step_update 状态机：同键 ACTIVE 折叠、相同终态重放去重、终态优先于迟到 ACTIVE、
+ *       不兼容终态与不兼容工具重用生成显式 SourceConflictRecord、text_delta 增量聚合与未闭合 incomplete 标记。
  */
 
+import { sha256CanonicalJsonHex } from "../core/crypto-and-canonical-json.ts";
 import type {
+  AdapterDiagnostic,
   RawJsonlLineRecord,
+  SourceConflictRecord,
   StructuredDecisionQuestion,
   StructuredDecisionResolutionState,
+  TranscriptDialect,
 } from "../core/schema.ts";
 import {
   asString,
@@ -35,6 +43,74 @@ import type {
   AdapterParseOutput,
 } from "./types.ts";
 
+export type AntigravityStepState =
+  | "ACTIVE"
+  | "RUNNING"
+  | "DONE"
+  | "ERROR"
+  | "CANCELED"
+  | "UNKNOWN";
+
+export interface AntigravityNativeStepRecord {
+  stepIndex: number;
+  type: string;
+  toolName: string | null;
+  status: AntigravityStepState;
+  observedStatuses: AntigravityStepState[];
+  lineNumbers: number[];
+  sourceRefs: string[];
+  outputText: string;
+  errorText: string;
+}
+
+export interface AntigravityStreamStepRecord {
+  logicalKey: string;
+  conversationId: string | null;
+  stepIndex: number;
+  stepType: string;
+  incarnation: number;
+  toolName: string | null;
+  paramsFingerprint: string | null;
+  state: AntigravityStepState;
+  lifecycleState: "complete" | "incomplete" | "conflict";
+  terminalStatesObserved: AntigravityStepState[];
+  text: string;
+  toolInput: unknown;
+  toolOutput: string;
+  errorText: string;
+  durationSeconds: number | null;
+  rawLineNumbers: number[];
+  sourceRefs: string[];
+}
+
+export interface AntigravityDeniedAction {
+  action: string;
+  command?: string | null;
+  reason?: string | null;
+  raw: Record<string, unknown>;
+}
+
+export interface AntigravityStreamResultTelemetry {
+  conversationId: string | null;
+  status: string | null;
+  response: string;
+  deniedActions: AntigravityDeniedAction[];
+  usage: Record<string, unknown> | null;
+  lineNumber: number;
+}
+
+export interface ParseAntigravityOptions {
+  explicitSessionId?: string | null;
+  invocationId?: string | null;
+}
+
+export interface AntigravityParseOutput extends AdapterParseOutput {
+  antigravityNativeSteps?: AntigravityNativeStepRecord[];
+  antigravityStreamSteps?: AntigravityStreamStepRecord[];
+  antigravityResultTelemetry?: AntigravityStreamResultTelemetry | null;
+  antigravityDeclaredTools?: string[];
+}
+
 interface PendingAntigravityCall {
   kind: "ask_question" | "tool";
   toolName: string;
@@ -43,6 +119,29 @@ interface PendingAntigravityCall {
   timestampIso: string | null;
   questions?: StructuredDecisionQuestion[];
   toolStepDraft?: AdapterDraftToolStep;
+}
+
+const ANTIGRAVITY_BRAIN_PATH_RE =
+  /(?:^|[/\\])(?:antigravity-)?brain[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f-]{8,})(?:[/\\]|$)/i;
+
+/** 从 Antigravity 路径提取会话 ID，兼容 /brain/<uuid>/ 与 /antigravity-brain/<uuid>/ 及 Windows 分隔符。 */
+export function extractAntigravitySessionIdFromPath(filePath: string): string | null {
+  const match = ANTIGRAVITY_BRAIN_PATH_RE.exec(filePath);
+  return match ? match[1]! : null;
+}
+
+function normalizeAntigravityState(raw: string | null): AntigravityStepState {
+  const upper = (raw ?? "").trim().toUpperCase();
+  if (upper === "ACTIVE") return "ACTIVE";
+  if (upper === "RUNNING" || upper === "IN_PROGRESS" || upper === "PENDING") return "RUNNING";
+  if (upper === "DONE" || upper === "COMPLETED" || upper === "SUCCESS") return "DONE";
+  if (upper === "ERROR" || upper === "FAILED") return "ERROR";
+  if (upper === "CANCELED" || upper === "CANCELLED") return "CANCELED";
+  return "UNKNOWN";
+}
+
+function isTerminalAntigravityState(state: AntigravityStepState): boolean {
+  return state === "DONE" || state === "ERROR" || state === "CANCELED";
 }
 
 function stripGenericTimestampsHeader(content: string): string {
@@ -118,7 +217,6 @@ export function unwrapAntigravityUserInput(rawContent: string): {
         .replace(/\r?\n$/u, "");
       return { contextSummary, userRequestBody: inner.trim() };
     }
-    // 超长提示词截断导致缺失闭合 </USER_REQUEST> 时保留完整剩余正文
     return { contextSummary, userRequestBody: afterOpenTag.trim() };
   }
 
@@ -166,10 +264,6 @@ function parseAntigravityQuestions(args: unknown): StructuredDecisionQuestion[] 
   return out;
 }
 
-/**
- * 解析 Antigravity `ask_question` 紧随的 GENERIC 回答正文（形如 `A1: ... \n A2: ...`）。
- * 自动区分「命中预设 option」与「用户手打自定义回答/自由备注」。
- */
 function applyAntigravityGenericAnswers(
   questions: StructuredDecisionQuestion[],
   genericBody: string,
@@ -226,7 +320,6 @@ function applyAntigravityGenericAnswers(
         q.freeTextNote = matched.freeTextRemainder;
       }
     } else {
-      // 用户选择了 Other 或直接输入自由文本，保留为高置信 freeTextNote
       q.freeTextNote = rawAns;
     }
   }
@@ -249,24 +342,549 @@ function isAntigravityLineHumanAdvancing(val: Record<string, unknown>): boolean 
 const NON_ANSWER_TOOL_OUTPUT_RE =
   /^(?:Showing lines \d+|Applied \d+ edit|Command exited with code|Exit code:|Wrote \d+ bytes|Error:|Traceback \(most recent call last\))/m;
 
-export function parseAntigravityTranscript(
+function looksLikeAntigravityStreamJson(
+  parsedLines: ReturnType<typeof parseRawJsonlLines>,
+): boolean {
+  let streamHits = 0;
+  let nativeHits = 0;
+  for (const line of parsedLines.slice(0, 60)) {
+    const val = line.value;
+    if (!val) continue;
+    const ev = asString(val.event);
+    if (
+      (ev === "init" && (isRecord(val.init) || typeof val.conversation_id === "string")) ||
+      (ev === "step_update" && isRecord(val.step_update)) ||
+      (ev === "result" && isRecord(val.result))
+    ) {
+      streamHits += 1;
+    }
+    const type = asString(val.type);
+    if (
+      (type === "USER_INPUT" ||
+        type === "PLANNER_RESPONSE" ||
+        type === "GENERIC" ||
+        type === "CHECKPOINT" ||
+        type === "SYSTEM_MESSAGE") &&
+      typeof val.step_index === "number"
+    ) {
+      nativeHits += 1;
+    }
+  }
+  return streamHits > 0 && streamHits >= nativeHits;
+}
+
+function parseDeniedActions(raw: unknown): AntigravityDeniedAction[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: AntigravityDeniedAction[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string") {
+      out.push({ action: entry, command: null, reason: null, raw: { action: entry } });
+      continue;
+    }
+    if (isRecord(entry)) {
+      const action = asString(entry.action) ?? asString(entry.tool) ?? asString(entry.type) ?? "unknown";
+      const command =
+        asString(entry.command) ??
+        asString(entry.commandLine) ??
+        asString(entry.target) ??
+        null;
+      const reason = asString(entry.reason) ?? asString(entry.message) ?? null;
+      out.push({ action, command, reason, raw: entry });
+    }
+  }
+  return out;
+}
+
+function fingerprintToolParams(params: unknown): string | null {
+  if (params === undefined || params === null) {
+    return null;
+  }
+  try {
+    return sha256CanonicalJsonHex(params).slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解析 Antigravity headless `stream-json` 输出，落地确定性 step_update 状态机去重。
+ */
+export function parseAntigravityStreamJsonTranscript(
   jsonlText: string,
-  sourceFile = "<memory.jsonl>",
-): AdapterParseOutput {
+  sourceFile = "<memory.stdout>",
+  options?: ParseAntigravityOptions,
+): AntigravityParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
   const lineIndex = buildParsedLineIndex(parsedLines);
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
+  const diagnostics: AdapterDiagnostic[] = [];
+  const conflicts: SourceConflictRecord[] = [];
 
-  let sessionId: string | null = null;
+  let sessionId: string | null = options?.explicitSessionId ?? extractAntigravitySessionIdFromPath(sourceFile);
+  let conversationId: string | null = null;
   let cwd: string | null = null;
   let modelId: string | null = null;
+  let declaredTools: string[] = [];
+  let resultTelemetry: AntigravityStreamResultTelemetry | null = null;
 
-  // 从路径猜测 brain/<uuid> 会话 ID
-  const pathUuidMatch = /\/brain\/([0-9a-f-]{8,})\//i.exec(sourceFile);
-  if (pathUuidMatch) {
-    sessionId = pathUuidMatch[1]!;
+  const invocationBoundary = options?.invocationId ?? sourceFile;
+
+  for (const line of parsedLines) {
+    const val = line.value;
+    if (!val) {
+      rawLines.push(makeInitialRawLineRecord(line, "parse_error", null));
+      continue;
+    }
+    const ev = asString(val.event) ?? asString(val.type) ?? "unknown";
+    const ts = asTimestampIso(val.timestamp) ?? asTimestampIso(val.created_at);
+    rawLines.push(makeInitialRawLineRecord(line, ev, ts));
   }
+
+  const rawLineByNo = new Map<number, RawJsonlLineRecord>();
+  for (const r of rawLines) {
+    rawLineByNo.set(r.lineNumber, r);
+  }
+
+  // step_update 状态机：键为 (effectiveSessionId, conversationId, stepIndex, stepType, incarnation)
+  const latestIncarnationByBaseKey = new Map<string, number>();
+  const stepByLogicalKey = new Map<string, AntigravityStreamStepRecord>();
+  const orderedSteps: AntigravityStreamStepRecord[] = [];
+
+  const recordSessionIdObservation = (observedId: string, lineNumber: number): void => {
+    if (!conversationId) {
+      conversationId = observedId;
+    }
+    if (!sessionId) {
+      sessionId = observedId;
+      return;
+    }
+    if (sessionId !== observedId) {
+      const conflictId = `session-mismatch:${sessionId}:${observedId}`;
+      if (!conflicts.some((c) => c.conflictId === conflictId)) {
+        conflicts.push({
+          conflictId,
+          kind: "session_id_mismatch",
+          severity: "error",
+          resolved: false,
+          summary: `Antigravity 会话 ID 冲突：已有 ${sessionId}，stdout L${lineNumber} 观测到 ${observedId}`,
+          conversationId: observedId,
+          stepIndex: null,
+          sources: [
+            { sourceKind: "explicit_or_path", state: sessionId, sourceRefs: [sourceFile] },
+            { sourceKind: "stdout", state: observedId, sourceRefs: [`stdout:L${lineNumber}`] },
+          ],
+        });
+      }
+    }
+  };
+
+  for (const line of parsedLines) {
+    const val = line.value;
+    if (!val) continue;
+    const rawRec = rawLineByNo.get(line.lineNumber)!;
+    const ev = asString(val.event) ?? "";
+    const ts = asTimestampIso(val.timestamp) ?? asTimestampIso(val.created_at);
+
+    if (ev === "init") {
+      const initObj = isRecord(val.init) ? val.init : null;
+      const cid = asString(val.conversation_id) ?? asString(initObj?.conversation_id);
+      if (cid) {
+        recordSessionIdObservation(cid, line.lineNumber);
+      }
+      if (initObj) {
+        if (!modelId) modelId = asString(initObj.model);
+        if (!cwd) cwd = asString(initObj.cwd);
+        if (Array.isArray(initObj.tools)) {
+          declaredTools = initObj.tools.filter((t): t is string => typeof t === "string");
+        }
+      }
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "antigravity_stream_init";
+      rawRec.dispositionDetail = "Antigravity stream-json 会话初始化元数据";
+      continue;
+    }
+
+    if (ev === "step_update" && isRecord(val.step_update)) {
+      const su = val.step_update;
+      const cid = asString(su.conversation_id) ?? conversationId;
+      if (cid) {
+        recordSessionIdObservation(cid, line.lineNumber);
+      }
+      const stepIndex = typeof su.step_index === "number" ? su.step_index : line.lineNumber - 1;
+      const stepType = (asString(su.step_type) ?? "unknown").toLowerCase();
+      const state = normalizeAntigravityState(asString(su.state));
+      const toolInfo = isRecord(su.tool_info) ? su.tool_info : null;
+      const toolName =
+        asString(su.tool_name) ??
+        asString(toolInfo?.name) ??
+        null;
+      const params = toolInfo?.parameters ?? toolInfo?.args ?? su.parameters ?? null;
+      const paramsFp = fingerprintToolParams(params);
+      const output =
+        asString(toolInfo?.output) ??
+        asString(su.output) ??
+        "";
+      const errText =
+        asString(toolInfo?.error) ??
+        asString(su.error) ??
+        "";
+      const textDelta = asString(su.text_delta);
+      const snapshotText = asString(su.text) ?? asString(su.content);
+      const durationSec = typeof su.duration_seconds === "number" ? su.duration_seconds : null;
+
+      const sessionBoundary = sessionId ?? cid ?? `inv:${invocationBoundary}`;
+      const convBoundary = cid ?? `inv:${invocationBoundary}`;
+      const baseKey = `${sessionBoundary}|${convBoundary}|${stepIndex}|${stepType}`;
+      let incarnation = latestIncarnationByBaseKey.get(baseKey) ?? 0;
+      let logicalKey = `${baseKey}#${incarnation}`;
+      let existing = stepByLogicalKey.get(logicalKey);
+
+      // 校验同键 tool_name 与参数指纹兼容性：若发生不兼容重用则分配新 incarnation 并记录冲突
+      if (existing && stepType === "tool") {
+        const nameConflict =
+          existing.toolName !== null &&
+          toolName !== null &&
+          existing.toolName !== toolName;
+        const paramsConflict =
+          existing.paramsFingerprint !== null &&
+          paramsFp !== null &&
+          existing.paramsFingerprint !== paramsFp;
+        if (nameConflict || paramsConflict) {
+          incarnation += 1;
+          latestIncarnationByBaseKey.set(baseKey, incarnation);
+          logicalKey = `${baseKey}#${incarnation}`;
+          const prevToolName = existing.toolName;
+          existing = undefined;
+          conflicts.push({
+            conflictId: `step-key-reuse:${baseKey}:${incarnation}`,
+            kind: "step_key_reuse",
+            severity: "error",
+            resolved: false,
+            summary: `step_index=${stepIndex} 被不兼容工具调用重用（${prevToolName ?? "?"} -> ${toolName ?? "?"}）`,
+            conversationId: cid ?? null,
+            stepIndex,
+            sources: [
+              {
+                sourceKind: "stdout",
+                state: `${prevToolName ?? "unknown"} -> ${toolName ?? "unknown"}`,
+                sourceRefs: [`stdout:L${line.lineNumber}`],
+              },
+            ],
+          });
+        }
+      }
+
+      const sourceRef = `stdout:L${line.lineNumber}`;
+      if (!existing) {
+        existing = {
+          logicalKey,
+          conversationId: cid ?? null,
+          stepIndex,
+          stepType,
+          incarnation,
+          toolName,
+          paramsFingerprint: paramsFp,
+          state,
+          lifecycleState: isTerminalAntigravityState(state) ? "complete" : "incomplete",
+          terminalStatesObserved: isTerminalAntigravityState(state) ? [state] : [],
+          text: "",
+          toolInput: params,
+          toolOutput: "",
+          errorText: "",
+          durationSeconds: durationSec,
+          rawLineNumbers: [],
+          sourceRefs: [],
+        };
+        stepByLogicalKey.set(logicalKey, existing);
+        latestIncarnationByBaseKey.set(baseKey, incarnation);
+        orderedSteps.push(existing);
+      }
+
+      existing.rawLineNumbers.push(line.lineNumber);
+      existing.sourceRefs.push(sourceRef);
+      if (!existing.toolName && toolName) {
+        existing.toolName = toolName;
+      }
+      if (!existing.paramsFingerprint && paramsFp) {
+        existing.paramsFingerprint = paramsFp;
+        existing.toolInput = params;
+      }
+      if (output) {
+        existing.toolOutput = output;
+      }
+      if (errText) {
+        existing.errorText = existing.errorText ? `${existing.errorText}\n${errText}` : errText;
+      }
+      if (durationSec !== null) {
+        existing.durationSeconds = durationSec;
+      }
+
+      // 文本聚合：明确声明 text_delta 按序追加；完整快照 text/content 取最后有效快照
+      if (textDelta !== null) {
+        existing.text += textDelta;
+      } else if (snapshotText !== null && snapshotText.length > 0) {
+        existing.text = snapshotText;
+      }
+
+      // 状态转换规则：
+      // 1) 同键重复 ACTIVE 折叠；
+      // 2) 终态优先于迟到 ACTIVE；
+      // 3) 相同终态重放幂等追加 evidence span；
+      // 4) 不兼容终态并存（如 DONE + ERROR）生成显式冲突。
+      if (isTerminalAntigravityState(state)) {
+        if (!existing.terminalStatesObserved.includes(state)) {
+          existing.terminalStatesObserved.push(state);
+        }
+        if (existing.terminalStatesObserved.length === 1) {
+          existing.state = state;
+          existing.lifecycleState = "complete";
+        } else {
+          existing.lifecycleState = "conflict";
+          const conflictId = `step-terminal-conflict:${logicalKey}`;
+          const statesJoined = existing.terminalStatesObserved.join(" vs ");
+          const existingConflict = conflicts.find((c) => c.conflictId === conflictId);
+          if (!existingConflict) {
+            conflicts.push({
+              conflictId,
+              kind: "incompatible_step_terminals",
+              severity: "error",
+              resolved: false,
+              summary: `step_index=${stepIndex} (${stepType}) 在同一 stdout 流中出现不兼容终态：${statesJoined}`,
+              conversationId: cid ?? null,
+              stepIndex,
+              sources: existing.terminalStatesObserved.map((st) => ({
+                sourceKind: "stdout",
+                state: st,
+                sourceRefs: [...existing!.sourceRefs],
+              })),
+            });
+          }
+        }
+      } else if (!isTerminalAntigravityState(existing.state)) {
+        existing.state = state;
+      }
+
+      rawRec.dispositionReason = `antigravity_stream_step_update:${stepType}:${state.toLowerCase()}`;
+      rawRec.dispositionDetail = `Antigravity stream-json step_update（step=${stepIndex}, type=${stepType}, state=${state}）`;
+      continue;
+    }
+
+    if (ev === "result" && isRecord(val.result)) {
+      const resObj = val.result;
+      const cid = asString(resObj.conversation_id) ?? asString(val.conversation_id) ?? conversationId;
+      if (cid) {
+        recordSessionIdObservation(cid, line.lineNumber);
+      }
+      const status = asString(resObj.status);
+      const response = asString(resObj.response) ?? "";
+      const deniedActions = parseDeniedActions(resObj.denied_actions);
+      const usage = isRecord(resObj.usage) ? resObj.usage : null;
+      resultTelemetry = {
+        conversationId: cid ?? null,
+        status,
+        response,
+        deniedActions,
+        usage,
+        lineNumber: line.lineNumber,
+      };
+
+      if (deniedActions.length > 0) {
+        diagnostics.push({
+          code: "capability_denial",
+          subcode: "denied_actions_recorded",
+          severity: "warning",
+          message: `Antigravity result 记录了 ${deniedActions.length} 项被拒动作（${deniedActions.map((d) => d.action).join(", ")}）`,
+          lineNumbers: [line.lineNumber],
+          details: { deniedActions },
+        });
+      }
+
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "antigravity_stream_result";
+      rawRec.dispositionDetail = `Antigravity stream-json 终态汇总 (${status ?? "unknown"})`;
+      continue;
+    }
+
+    rawRec.disposition = "removed_noise_or_meta";
+    rawRec.dispositionReason = `antigravity_stream_unmapped:${ev || "unknown"}`;
+    rawRec.dispositionDetail = `Antigravity stream-json 未映射事件 (${ev || "unknown"})`;
+  }
+
+  // 将状态机结算后的唯一逻辑步骤投影为规范化 DraftItems
+  let lastAssistantText = "";
+  for (const step of orderedSteps) {
+    const firstLineNo = step.rawLineNumbers[0] ?? 1;
+    const firstRaw = rawLineByNo.get(firstLineNo);
+    const ts = firstRaw?.timestampIso ?? null;
+    const locator = `step-${step.stepIndex}${step.incarnation > 0 ? `#inc-${step.incarnation}` : ""}`;
+
+    if (step.lifecycleState === "incomplete") {
+      diagnostics.push({
+        code: "incomplete_step",
+        subcode: `${step.stepType}_unclosed`,
+        severity: "warning",
+        message: `Antigravity stream-json 步骤 step_index=${step.stepIndex} (${step.stepType}) 处于未闭合 ${step.state} 状态`,
+        lineNumbers: [...step.rawLineNumbers],
+      });
+    }
+
+    if (step.stepType === "user_input") {
+      const body = step.text.trim();
+      if (body) {
+        const unwrapped = unwrapAntigravityUserInput(body);
+        const split = splitKanbanWorkspacePreamble(unwrapped.userRequestBody);
+        if (split.taskBody.trim()) {
+          draftItems.push({
+            kind: "user_prompt",
+            timestampIso: ts,
+            text: split.taskBody.trim(),
+            rawTextBeforeUnwrap: split.preamble ? unwrapped.userRequestBody : undefined,
+            promptSource: "antigravity_stream_user_input",
+            sourceSpan: spanFromLines(lineIndex, step.rawLineNumbers, locator),
+            rawLineNumbers: [...step.rawLineNumbers],
+          });
+        }
+      }
+      continue;
+    }
+
+    if (step.stepType === "tool") {
+      const toolName = step.toolName ?? "unknown_tool";
+      const hasError =
+        step.state === "ERROR" ||
+        step.state === "CANCELED" ||
+        step.lifecycleState !== "complete" ||
+        Boolean(step.errorText.trim());
+      const outputParts: string[] = [];
+      if (step.toolOutput) outputParts.push(step.toolOutput);
+      if (step.errorText) outputParts.push(`[error] ${step.errorText}`);
+      if (step.lifecycleState === "incomplete") {
+        outputParts.push(`[incomplete: last observed state=${step.state}]`);
+      } else if (step.lifecycleState === "conflict") {
+        outputParts.push(`[conflict: terminals=${step.terminalStatesObserved.join(", ")}]`);
+      }
+
+      const lastLineNo = step.rawLineNumbers[step.rawLineNumbers.length - 1] ?? firstLineNo;
+      draftItems.push({
+        kind: "tool_step",
+        timestampIso: ts,
+        toolCallId: locator,
+        toolName,
+        toolKind: classifyToolKind(toolName),
+        targetSummary: summarizeToolTarget(toolName, step.toolInput ?? {}),
+        touchedFiles: extractTouchedFilesFromArgs(step.toolInput ?? {}),
+        inputText: stringifyCompact(step.toolInput ?? {}),
+        outputText: outputParts.join("\n"),
+        hasError,
+        resultLineNumber: step.lifecycleState === "complete" ? lastLineNo : null,
+        sourceSpan: spanFromLines(lineIndex, step.rawLineNumbers, locator),
+        rawLineNumbers: [...step.rawLineNumbers],
+      });
+      continue;
+    }
+
+    if (step.stepType === "agent_response") {
+      const body = step.text.trim();
+      if (body) {
+        lastAssistantText = body;
+        draftItems.push({
+          kind: "assistant_message",
+          timestampIso: ts,
+          text: body,
+          nativePhase: null,
+          accompaniedToolNames: [],
+          precedesDecisionTool: false,
+          sourceSpan: spanFromLines(lineIndex, step.rawLineNumbers, locator),
+          rawLineNumbers: [...step.rawLineNumbers],
+        });
+      }
+    }
+  }
+
+  // 若 result 携带最终 response 且未被最后一条 agent_response 完整涵盖，则补充为 turn final assistant_message
+  if (resultTelemetry && resultTelemetry.response.trim()) {
+    const trimmedResp = resultTelemetry.response.trim();
+    if (trimmedResp !== lastAssistantText.trim()) {
+      const rawResLine = rawLineByNo.get(resultTelemetry.lineNumber);
+      draftItems.push({
+        kind: "assistant_message",
+        timestampIso: rawResLine?.timestampIso ?? null,
+        text: trimmedResp,
+        nativePhase: "final_answer",
+        accompaniedToolNames: [],
+        precedesDecisionTool: false,
+        sourceSpan: spanFromLines(lineIndex, [resultTelemetry.lineNumber], "stream-result"),
+        rawLineNumbers: [resultTelemetry.lineNumber],
+      });
+    }
+  }
+
+  draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);
+
+  return {
+    harness: "antigravity",
+    dialect: "antigravity.stream-json.v1",
+    sessionId,
+    cwd,
+    gitBranch: null,
+    modelId,
+    sourceFile,
+    knownStructuralGaps: [
+      "Antigravity stream-json 仅包含流式事件与工具摘要；完整入参/输出与用户正文建议通过 fuseAntigravitySources 与 native transcript 融合",
+    ],
+    diagnostics,
+    unresolvedSourceConflicts: conflicts,
+    rawLines,
+    draftItems,
+    antigravityStreamSteps: orderedSteps,
+    antigravityResultTelemetry: resultTelemetry,
+    antigravityDeclaredTools: declaredTools,
+  };
+}
+
+export function parseAntigravityTranscript(
+  jsonlText: string,
+  sourceFile = "<memory.jsonl>",
+  options?: ParseAntigravityOptions,
+): AntigravityParseOutput {
+  const parsedLines = parseRawJsonlLines(jsonlText);
+  if (looksLikeAntigravityStreamJson(parsedLines)) {
+    return parseAntigravityStreamJsonTranscript(jsonlText, sourceFile, options);
+  }
+
+  const lineIndex = buildParsedLineIndex(parsedLines);
+  const rawLines: RawJsonlLineRecord[] = [];
+  const draftItems: AdapterDraftItem[] = [];
+  const diagnostics: AdapterDiagnostic[] = [];
+  const conflicts: SourceConflictRecord[] = [];
+
+  const pathSessionId = extractAntigravitySessionIdFromPath(sourceFile);
+  let sessionId: string | null = options?.explicitSessionId ?? pathSessionId;
+  if (
+    options?.explicitSessionId &&
+    pathSessionId &&
+    options.explicitSessionId !== pathSessionId
+  ) {
+    conflicts.push({
+      conflictId: `native-session-mismatch:${options.explicitSessionId}:${pathSessionId}`,
+      kind: "session_id_mismatch",
+      severity: "error",
+      resolved: false,
+      summary: `显式传入 sessionId (${options.explicitSessionId}) 与 native 路径会话 ID (${pathSessionId}) 不一致`,
+      conversationId: options.explicitSessionId,
+      stepIndex: null,
+      sources: [
+        { sourceKind: "explicit_session_id", state: options.explicitSessionId, sourceRefs: [sourceFile] },
+        { sourceKind: "native_path", state: pathSessionId, sourceRefs: [sourceFile] },
+      ],
+    });
+  }
+
+  let cwd: string | null = null;
+  let modelId: string | null = null;
 
   for (const line of parsedLines) {
     const val = line.value;
@@ -288,6 +906,52 @@ export function parseAntigravityTranscript(
   }
 
   const pendingQueue: PendingAntigravityCall[] = [];
+  const nativeStepsByIndex = new Map<number, AntigravityNativeStepRecord>();
+
+  const recordNativeStep = (
+    stepIndex: number,
+    type: string,
+    status: AntigravityStepState,
+    lineNumber: number,
+    toolName: string | null,
+    outputText: string,
+    errorText: string,
+  ): void => {
+    const ref = `native:L${lineNumber}`;
+    const existing = nativeStepsByIndex.get(stepIndex);
+    if (!existing) {
+      nativeStepsByIndex.set(stepIndex, {
+        stepIndex,
+        type,
+        toolName,
+        status,
+        observedStatuses: [status],
+        lineNumbers: [lineNumber],
+        sourceRefs: [ref],
+        outputText,
+        errorText,
+      });
+      return;
+    }
+    existing.lineNumbers.push(lineNumber);
+    existing.sourceRefs.push(ref);
+    if (!existing.observedStatuses.includes(status)) {
+      existing.observedStatuses.push(status);
+    }
+    if (!existing.toolName && toolName) {
+      existing.toolName = toolName;
+    }
+    if (outputText) {
+      existing.outputText = outputText;
+    }
+    if (errorText) {
+      existing.errorText = existing.errorText ? `${existing.errorText}\n${errorText}` : errorText;
+    }
+    // 终态优先于 RUNNING
+    if (isTerminalAntigravityState(status) || !isTerminalAntigravityState(existing.status)) {
+      existing.status = status;
+    }
+  };
 
   const hasLaterHumanAdvancing = (afterLineNumber: number): boolean => {
     for (const l of parsedLines) {
@@ -298,7 +962,6 @@ export function parseAntigravityTranscript(
     return false;
   };
 
-  // 进入新用户轮次或下一轮规划时结算未闭环的残留调用，避免跨轮 FIFO 偏移串线
   const flushStalePendingQueue = (): void => {
     while (pendingQueue.length > 0) {
       const stale = pendingQueue.shift()!;
@@ -348,7 +1011,6 @@ export function parseAntigravityTranscript(
         });
       }
 
-      // 尝试从工作区提示里提取 cwd
       if (!cwd) {
         const wsMatch = /工作区[：:]\s*`?(\/[^\s`；;，,]+)`?/.exec(userRequestBody);
         if (wsMatch) {
@@ -471,33 +1133,51 @@ export function parseAntigravityTranscript(
     }
 
     if (type === "GENERIC") {
-      const status = (asString(val.status) ?? "").toUpperCase();
-      if (status === "RUNNING" || status === "IN_PROGRESS" || status === "PENDING") {
-        // 非终态进度行不消耗待配对工具队首
-        rawRec.disposition = "removed_noise_or_meta";
-        rawRec.dispositionReason = `antigravity_generic_non_terminal:${status}`;
-        rawRec.dispositionDetail = `Antigravity 非终态 GENERIC 进度记录 (${status})，不消耗工具配对队列`;
-        continue;
-      }
-
+      const rawStatus = (asString(val.status) ?? "").toUpperCase();
+      const normStatus = normalizeAntigravityState(rawStatus);
       const rawContent = asString(val.content) ?? "";
       const errorText = asString(val.error) ?? "";
       const body = stripGenericTimestampsHeader(rawContent);
+
+      if (rawStatus === "RUNNING" || rawStatus === "IN_PROGRESS" || rawStatus === "PENDING") {
+        // 保留 native step 状态以供双源融合检出 DONE vs RUNNING，同时不消耗待配对工具队首
+        recordNativeStep(
+          stepIndex,
+          "GENERIC",
+          "RUNNING",
+          line.lineNumber,
+          pendingQueue[0]?.toolName ?? null,
+          body || rawContent,
+          errorText,
+        );
+        rawRec.disposition = "removed_noise_or_meta";
+        rawRec.dispositionReason = `antigravity_generic_non_terminal:${rawStatus}`;
+        rawRec.dispositionDetail = `Antigravity 非终态 GENERIC 进度记录 (${rawStatus})，不消耗工具配对队列`;
+        continue;
+      }
+
       const pending = pendingQueue.shift();
+      recordNativeStep(
+        stepIndex,
+        "GENERIC",
+        normStatus,
+        line.lineNumber,
+        pending?.toolName ?? null,
+        body || rawContent,
+        errorText,
+      );
 
       if (pending && pending.kind === "ask_question") {
         const questions = pending.questions ?? [];
         const spanLines = [pending.lineNumber, line.lineNumber];
         const isGenericError =
-          status === "ERROR" || status === "FAILED" || Boolean(errorText.trim());
+          rawStatus === "ERROR" || rawStatus === "FAILED" || Boolean(errorText.trim());
         const hasStructuredPrefix = /^A\d+\s*:/m.test(body);
         const rejectionPattern =
           /^\s*(?:error\s*:\s*)?(?:the\s+)?user\s+(?:cancelled|canceled|rejected|declined|dismissed)\b/i;
-        // 仅当状态为取消、出错附带取消说明，或无 A1: 前缀的简短系统拒绝回执时判拒绝；
-        // 不因成功 A1: 回答正文提及“user rejected”而误杀真实回答。
         const isCancelledOrRejected =
-          status === "CANCELLED" ||
-          status === "CANCELED" ||
+          rawStatus === "CANCELLED" ||
+          rawStatus === "CANCELED" ||
           (isGenericError &&
             /\buser\s+(?:cancelled|canceled|rejected|declined|dismissed)\b/i.test(
               `${body}\n${errorText}`,
@@ -545,8 +1225,10 @@ export function parseAntigravityTranscript(
         pending.toolStepDraft.outputText = combinedOutput;
         pending.toolStepDraft.resultLineNumber = line.lineNumber;
         pending.toolStepDraft.hasError =
-          status === "ERROR" ||
-          status === "FAILED" ||
+          rawStatus === "ERROR" ||
+          rawStatus === "FAILED" ||
+          rawStatus === "CANCELED" ||
+          rawStatus === "CANCELLED" ||
           Boolean(errorText.trim()) ||
           (pending.toolStepDraft.toolKind === "command" &&
             /Command exited with code [1-9]|^Error:/m.test(body));
@@ -606,7 +1288,6 @@ export function parseAntigravityTranscript(
     rawRec.dispositionReason = `antigravity_unmapped:${type}`;
   }
 
-  // 补发无 GENERIC 回答的 ask_question
   for (const pending of pendingQueue) {
     if (pending.kind !== "ask_question") {
       continue;
@@ -628,8 +1309,12 @@ export function parseAntigravityTranscript(
 
   draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);
 
+  const nativeSteps = [...nativeStepsByIndex.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+  const dialect: TranscriptDialect = "antigravity.native.v1";
+
   return {
     harness: "antigravity",
+    dialect,
     sessionId,
     cwd,
     gitBranch: null,
@@ -638,7 +1323,10 @@ export function parseAntigravityTranscript(
     knownStructuralGaps: [
       "Antigravity CLI 当前未单独结构化落盘计划审批或普通工具拒绝事件（ask_question 已一等公民支持）",
     ],
+    diagnostics,
+    unresolvedSourceConflicts: conflicts,
     rawLines,
     draftItems,
+    antigravityNativeSteps: nativeSteps,
   };
 }
