@@ -9,6 +9,7 @@ import type {
   AdapterDraftItem,
   AdapterParseOutput,
 } from "../adapters/types.ts";
+import { sha256CanonicalJsonDigest, sha256Digest } from "./crypto-and-canonical-json.ts";
 import {
   detectNoiseFlagsForChannelText,
   INJECTION_TREATMENT_USER_AUTHORED,
@@ -75,6 +76,8 @@ export function resolveProjectionOptions(
     level2ItemMaxBytes:
       options?.level2ItemMaxBytes ?? DEFAULT_PROJECTION_OPTIONS.level2ItemMaxBytes,
     redactSecrets: options?.redactSecrets ?? DEFAULT_PROJECTION_OPTIONS.redactSecrets,
+    canonicalSourceUri:
+      options?.canonicalSourceUri ?? DEFAULT_PROJECTION_OPTIONS.canonicalSourceUri,
   };
 }
 
@@ -1116,6 +1119,14 @@ export function buildSessionExtractionTrace(
 
       const item: CanonicalUserPromptItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "user_prompt",
+          authorship,
+          redactedText,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "user_prompt",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1166,6 +1177,15 @@ export function buildSessionExtractionTrace(
       const hasSel = questions.some((q) => q.selectedOptionLabels.length > 0);
       const item: CanonicalStructuredDecisionItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "structured_user_decision",
+          draft.decisionToolName,
+          draft.resolutionState,
+          questions,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "structured_user_decision",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1191,8 +1211,26 @@ export function buildSessionExtractionTrace(
     }
 
     if (draft.kind === "plan_lifecycle_event") {
+      const planText = draft.planText ? maybeRedact(draft.planText, options.redactSecrets, hits) : null;
+      const approvalEvidence = draft.approvalEvidence
+        ? maybeRedact(draft.approvalEvidence, options.redactSecrets, hits)
+        : null;
+      const followupInstructionText = draft.followupInstructionText
+        ? maybeRedact(draft.followupInstructionText, options.redactSecrets, hits)
+        : null;
       const item: CanonicalPlanLifecycleItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "plan_lifecycle_event",
+          draft.stage,
+          planText,
+          draft.planFilePath,
+          approvalEvidence,
+          followupInstructionText,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "plan_lifecycle_event",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1207,14 +1245,10 @@ export function buildSessionExtractionTrace(
         redactionHits: hits,
         stage: draft.stage,
         toolCallId: draft.toolCallId,
-        planText: draft.planText ? maybeRedact(draft.planText, options.redactSecrets, hits) : null,
+        planText,
         planFilePath: draft.planFilePath,
-        approvalEvidence: draft.approvalEvidence
-          ? maybeRedact(draft.approvalEvidence, options.redactSecrets, hits)
-          : null,
-        followupInstructionText: draft.followupInstructionText
-          ? maybeRedact(draft.followupInstructionText, options.redactSecrets, hits)
-          : null,
+        approvalEvidence,
+        followupInstructionText,
       };
       canonicalItems.push(item);
       totalRedactionHits += hits.length;
@@ -1222,8 +1256,21 @@ export function buildSessionExtractionTrace(
     }
 
     if (draft.kind === "tool_rejection_event") {
+      const toolInputSummary = draft.toolInputSummary
+        ? maybeRedact(draft.toolInputSummary, options.redactSecrets, hits)
+        : null;
+      const rejectionText = maybeRedact(draft.rejectionText, options.redactSecrets, hits);
       const item: CanonicalToolRejectionItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "tool_rejection_event",
+          draft.toolName,
+          toolInputSummary,
+          rejectionText,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "tool_rejection_event",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1233,10 +1280,8 @@ export function buildSessionExtractionTrace(
         redactionHits: hits,
         toolCallId: draft.toolCallId,
         toolName: draft.toolName,
-        toolInputSummary: draft.toolInputSummary
-          ? maybeRedact(draft.toolInputSummary, options.redactSecrets, hits)
-          : null,
-        rejectionText: maybeRedact(draft.rejectionText, options.redactSecrets, hits),
+        toolInputSummary,
+        rejectionText,
       };
       canonicalItems.push(item);
       totalRedactionHits += hits.length;
@@ -1272,6 +1317,14 @@ export function buildSessionExtractionTrace(
 
       const item: CanonicalAssistantMessageItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "assistant_message",
+          classified.tier,
+          redactedText,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "assistant_message",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1298,6 +1351,18 @@ export function buildSessionExtractionTrace(
       const targetSummary = maybeRedact(draft.targetSummary, options.redactSecrets, hits);
       const item: CanonicalToolStepItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "tool_step",
+          draft.toolName,
+          draft.toolKind,
+          targetSummary,
+          inputText,
+          outputText,
+          draft.hasError,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "tool_step",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1325,6 +1390,14 @@ export function buildSessionExtractionTrace(
       const summary = maybeRedact(draft.summary, options.redactSecrets, hits);
       const item: CanonicalReasoningBlockItem = {
         id,
+        contentDigest: sha256CanonicalJsonDigest([
+          "canonical/v2",
+          "reasoning_block",
+          summary,
+          text,
+          draft.sourceSpan.startLine,
+          draft.sourceSpan.endLine,
+        ]),
         kind: "reasoning_block",
         turnNumber,
         timestampIso: draft.timestampIso,
@@ -1344,6 +1417,15 @@ export function buildSessionExtractionTrace(
     const sysSummary = maybeRedact(draft.summary, options.redactSecrets, hits);
     const item: CanonicalSystemEventItem = {
       id,
+      contentDigest: sha256CanonicalJsonDigest([
+        "canonical/v2",
+        "system_event",
+        draft.systemKind,
+        sysSummary,
+        sysText,
+        draft.sourceSpan.startLine,
+        draft.sourceSpan.endLine,
+      ]),
       kind: "system_event",
       turnNumber,
       timestampIso: draft.timestampIso,
@@ -1611,6 +1693,7 @@ export function buildSessionExtractionTrace(
           endByteOffset: item.sourceSpan.endByteOffset,
           byteLength: clamped.byteLength,
           truncated: clamped.truncated,
+          contentDigest: sha256Digest(clamped.content),
           content: clamped.content,
         });
       }
@@ -1685,6 +1768,7 @@ export function buildSessionExtractionTrace(
         endByteOffset: item.sourceSpan.endByteOffset,
         byteLength: clamped.byteLength,
         truncated: clamped.truncated,
+        contentDigest: sha256Digest(clamped.content),
         content: clamped.content,
       });
 
@@ -1753,6 +1837,7 @@ export function buildSessionExtractionTrace(
         endByteOffset: item.sourceSpan.endByteOffset,
         byteLength: clamped.byteLength,
         truncated: clamped.truncated,
+        contentDigest: sha256Digest(clamped.content),
         content: clamped.content,
       });
 
@@ -1801,10 +1886,12 @@ export function buildSessionExtractionTrace(
     level2ItemsById,
   };
 
+  const effectiveSourceFile = options.canonicalSourceUri ?? parsed.sourceFile;
+
   const renderedMarkdown = renderCondensedMarkdown(
     parsed.harness,
     parsed.sessionId,
-    parsed.sourceFile,
+    effectiveSourceFile,
     level0Entries,
     options,
   );
@@ -1866,7 +1953,7 @@ export function buildSessionExtractionTrace(
   const strictIntent = projectStrictIntentEvidence(canonicalItems, {
     harness: parsed.harness,
     sessionId: parsed.sessionId,
-    sourceFile: parsed.sourceFile,
+    sourceFile: effectiveSourceFile,
     knownStructuralGaps: effectiveKnownStructuralGaps,
   });
 
@@ -1884,7 +1971,7 @@ export function buildSessionExtractionTrace(
       cwd: parsed.cwd,
       gitBranch: parsed.gitBranch,
       modelId: parsed.modelId,
-      sourceFile: parsed.sourceFile,
+      sourceFile: effectiveSourceFile,
       startedAtIso: timestamps[0] ?? null,
       endedAtIso: timestamps[timestamps.length - 1] ?? null,
       knownStructuralGaps: effectiveKnownStructuralGaps,

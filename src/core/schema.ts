@@ -5,6 +5,8 @@
 
 export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
 
+export type Digest = `sha256:${string}`;
+
 export type AssistantTier =
   | "turn_final_response"
   | "pre_decision_context"
@@ -157,6 +159,8 @@ export type StructuredDecisionResolutionState =
 
 export interface CanonicalItemBase {
   id: string;
+  /** 内容寻址摘要（脱离顺序号与宿主机绝对路径）。 */
+  contentDigest: Digest;
   turnNumber: number;
   timestampIso: string | null;
   authorship: MessageAuthorship;
@@ -314,6 +318,8 @@ export interface Level2HeavyItem {
   endByteOffset: number;
   byteLength: number;
   truncated: boolean;
+  /** 与落盘 UTF-8 正文逐字节一致的 SHA-256 摘要。 */
+  contentDigest: Digest;
   content: string;
 }
 
@@ -354,6 +360,11 @@ export interface ProjectionOptions {
   level2ItemMaxBytes?: number;
   /** 是否对所有文本强制运行 secrets 脱敏（默认 true）。 */
   redactSecrets?: boolean;
+  /**
+   * 规范来源 URI（如 `source://session/codex-round-1`）；提供后替代宿主机绝对路径
+   * 用于 signalId、metadata.sourceFile 与 Markdown 头部，确保跨机重放零路径漂移。
+   */
+  canonicalSourceUri?: string | null;
 }
 
 export interface ResolvedProjectionOptions {
@@ -363,6 +374,7 @@ export interface ResolvedProjectionOptions {
   level1NarrativeMaxBytes: number;
   level2ItemMaxBytes: number;
   redactSecrets: boolean;
+  canonicalSourceUri: string | null;
 }
 
 export type Level0Entry =
@@ -507,4 +519,5 @@ export const DEFAULT_PROJECTION_OPTIONS: ResolvedProjectionOptions = {
   level1NarrativeMaxBytes: 4096,
   level2ItemMaxBytes: 262144,
   redactSecrets: true,
+  canonicalSourceUri: null,
 };
