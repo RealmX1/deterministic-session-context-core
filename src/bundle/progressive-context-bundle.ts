@@ -12,19 +12,32 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { sha256Digest } from "../core/crypto-and-canonical-json.ts";
+import { DsccError } from "../core/errors.ts";
 import { redactSecrets, utf8ByteLength } from "../core/redaction-and-noise.ts";
 import type {
+  AdapterDiagnostic,
+  Digest,
   HarnessKind,
+  Level2HeavyItem,
   SessionExtractionTrace,
+  SourceConflictRecord,
   StrictIntentEvidenceProjection,
+  TranscriptDialect,
 } from "../core/schema.ts";
 import {
   renderActivityGroupLevel1Markdown,
   truncateUtf8ByBytes,
   type OmittedLevel2ItemRange,
 } from "../core/timeline-and-projections.ts";
+import {
+  computeBundleRootDigest,
+  extractManifestCoreForRootDigest,
+  verifyProgressiveContextBundle,
+} from "./verify-bundle.ts";
 
 export const DEFAULT_BUNDLE_MAX_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
+const ZERO_DIGEST: Digest = `sha256:${"0".repeat(64)}`;
 
 export interface BundleGroupManifestEntry {
   groupId: string;
@@ -43,7 +56,7 @@ export interface BundleItemManifestEntry {
   itemId: string;
   groupId: string;
   filePath: string | null;
-  kind: "tool_step" | "reasoning_block" | "narrative_overflow";
+  kind: Level2HeavyItem["kind"];
   title: string;
   startLine: number;
   endLine: number;
@@ -51,13 +64,20 @@ export interface BundleItemManifestEntry {
   endByteOffset: number;
   byteLength: number;
   truncated: boolean;
+  evidenceBearing: boolean;
+  contentDigest: Digest;
   omittedDueToBundleBudget: boolean;
 }
 
 export interface ProgressiveContextBundleManifest {
-  schemaVersion: "1.0";
+  schemaVersion: "2.0";
+  parserVersion: string;
   generatedAtIso: string;
   harness: HarnessKind;
+  dialect: TranscriptDialect;
+  sourceDigest: Digest;
+  bundleRootDigest: Digest;
+  verifiedLevel2BodyCount: number;
   sessionId: string | null;
   cwd: string | null;
   gitBranch: string | null;
@@ -66,6 +86,8 @@ export interface ProgressiveContextBundleManifest {
   asOfTimestampIso: string | null;
   completeness: "complete" | "partial_with_known_structural_gaps";
   knownStructuralGaps: string[];
+  diagnostics: AdapterDiagnostic[];
+  unresolvedSourceConflicts: SourceConflictRecord[];
   options: SessionExtractionTrace["options"];
   files: {
     condensedContextPath: string;
@@ -84,6 +106,7 @@ export interface ProgressiveContextBundleManifest {
 export interface MaterializeBundleOptions {
   maxTotalBytes?: number;
   generatedAtIso?: string;
+  allowUnresolvedConflicts?: boolean;
 }
 
 function isExistingControlledBundleRoot(resolvedOut: string): boolean {
@@ -95,7 +118,7 @@ function isExistingControlledBundleRoot(resolvedOut: string): boolean {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
     const files = parsed.files as Record<string, unknown> | undefined;
     return (
-      parsed.schemaVersion === "1.0" &&
+      (parsed.schemaVersion === "1.0" || parsed.schemaVersion === "2.0") &&
       typeof files === "object" &&
       files !== null &&
       files.condensedContextPath === "00-condensed-context.md" &&
@@ -208,14 +231,64 @@ export function materializeProgressiveContextBundle(
   options?: MaterializeBundleOptions,
 ): ProgressiveContextBundleManifest {
   if (!trace.options.redactSecrets) {
-    throw new Error(
+    throw new DsccError(
+      "E_INVALID_CLI_ARGS",
       "安全约束：materializeProgressiveContextBundle 强制要求 redactSecrets=true，禁止将未脱敏上下文包落盘。",
     );
   }
 
   const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_BUNDLE_MAX_TOTAL_BYTES;
   if (!Number.isFinite(maxTotalBytes) || maxTotalBytes <= 0) {
-    throw new Error(`非法的 maxTotalBytes 预算值: ${String(maxTotalBytes)}`);
+    throw new DsccError(
+      "E_INVALID_CLI_ARGS",
+      `非法的 maxTotalBytes 预算值: ${String(maxTotalBytes)}`,
+    );
+  }
+
+  const allowUnresolvedConflicts = options?.allowUnresolvedConflicts === true;
+  const unresolvedConflicts = trace.metadata.unresolvedSourceConflicts.filter((c) => !c.resolved);
+  if (!allowUnresolvedConflicts && unresolvedConflicts.length > 0) {
+    throw new DsccError(
+      "E_UNRESOLVED_SOURCE_CONFLICT",
+      `存在 ${unresolvedConflicts.length} 项未解决的来源冲突，拒绝发布分层包`,
+      { details: { conflictIds: unresolvedConflicts.map((c) => c.conflictId) } },
+    );
+  }
+
+  if (trace.metadata.dialect === "unknown_dialect") {
+    throw new DsccError("E_UNKNOWN_DIALECT", "无法发布未知协议方言的上下文包");
+  }
+
+  if (trace.condensed.stats.rawTotalBytes <= 0) {
+    throw new DsccError("E_EMPTY_INPUT", "原始输入为空（0 bytes），禁止发布空上下文包");
+  }
+  if (trace.condensed.stats.rawLineCount <= 0) {
+    throw new DsccError("E_NO_RECORDS", "原始输入无有效记录，禁止发布上下文包");
+  }
+
+  const hasUnavailableDiag = trace.metadata.diagnostics.some(
+    (d) => d.code === "harness_unavailable",
+  );
+  if (trace.condensed.stats.semanticRecordCount <= 0) {
+    if (hasUnavailableDiag) {
+      const first = trace.metadata.diagnostics.find((d) => d.code === "harness_unavailable")!;
+      throw new DsccError(
+        "E_HARNESS_UNAVAILABLE",
+        `Harness 不可用（${first.subcode ?? "unavailable"}）：${first.message}`,
+        { details: { diagnostics: trace.metadata.diagnostics } },
+      );
+    }
+    throw new DsccError(
+      "E_NO_SEMANTIC_RECORDS",
+      "未提取出任何有效语义记录（semanticRecordCount=0），禁止静默落盘空上下文包",
+    );
+  }
+
+  if (trace.condensed.level2Items.length <= 0) {
+    throw new DsccError(
+      "E_EMPTY_L2",
+      "level2Items 为空，禁止发布无 L2 证据的上下文包",
+    );
   }
 
   const resolvedOut = path.resolve(outputDir);
@@ -231,6 +304,8 @@ export function materializeProgressiveContextBundle(
     );
   }
 
+  const generatedAtIso = options?.generatedAtIso ?? new Date().toISOString();
+
   // 防御性脱敏兜底（幂等）
   const condensedRel = "00-condensed-context.md";
   let condensedContent = redactSecrets(trace.condensed.renderedMarkdown).text;
@@ -240,11 +315,24 @@ export function materializeProgressiveContextBundle(
   let intentJson = redactSecrets(JSON.stringify(trace.strictIntent, null, 2) + "\n").text;
   let intentBytes = utf8ByteLength(intentJson);
 
-  const redactedL2Contents = trace.condensed.level2Items.map((item) => ({
-    item,
-    content: redactSecrets(item.content).text,
-  }));
-  const l2BytesList = redactedL2Contents.map((entry) => utf8ByteLength(entry.content));
+  interface PreparedL2Entry {
+    item: Level2HeavyItem;
+    content: string;
+    byteLength: number;
+    truncated: boolean;
+    contentDigest: Digest;
+  }
+
+  const redactedL2Contents: PreparedL2Entry[] = trace.condensed.level2Items.map((item) => {
+    const content = redactSecrets(item.content).text;
+    return {
+      item,
+      content,
+      byteLength: utf8ByteLength(content),
+      truncated: item.truncated,
+      contentDigest: sha256Digest(content),
+    };
+  });
 
   const groupIndex: BundleGroupManifestEntry[] = trace.condensed.activityGroups.map((group) => ({
     groupId: group.groupId,
@@ -263,10 +351,17 @@ export function materializeProgressiveContextBundle(
     itemIndex: BundleItemManifestEntry[],
     totalBundleWrittenBytes: number,
     omittedCount: number,
+    verifiedLevel2BodyCount: number,
+    bundleRootDigest: Digest,
   ): ProgressiveContextBundleManifest => ({
-    schemaVersion: "1.0",
-    generatedAtIso: options?.generatedAtIso ?? new Date().toISOString(),
+    schemaVersion: "2.0",
+    parserVersion: trace.metadata.parserVersion,
+    generatedAtIso,
     harness: trace.metadata.harness,
+    dialect: trace.metadata.dialect,
+    sourceDigest: trace.metadata.sourceDigest,
+    bundleRootDigest,
+    verifiedLevel2BodyCount,
     sessionId: trace.metadata.sessionId,
     cwd: trace.metadata.cwd,
     gitBranch: trace.metadata.gitBranch,
@@ -275,6 +370,8 @@ export function materializeProgressiveContextBundle(
     asOfTimestampIso: trace.metadata.endedAtIso,
     completeness: trace.strictIntent.completeness,
     knownStructuralGaps: trace.metadata.knownStructuralGaps,
+    diagnostics: trace.metadata.diagnostics,
+    unresolvedSourceConflicts: trace.metadata.unresolvedSourceConflicts,
     options: trace.options,
     files: {
       condensedContextPath: condensedRel,
@@ -290,6 +387,91 @@ export function materializeProgressiveContextBundle(
     groupIndex,
     itemIndex,
   });
+
+  const buildItemIndexEntries = (omittedSet: ReadonlySet<string>): BundleItemManifestEntry[] =>
+    redactedL2Contents.map((entry) => {
+      const isOmitted = omittedSet.has(entry.item.itemId);
+      return {
+        itemId: entry.item.itemId,
+        groupId: entry.item.groupId,
+        filePath: isOmitted ? null : `items/${entry.item.itemId}.txt`,
+        kind: entry.item.kind,
+        title: entry.item.title,
+        startLine: entry.item.startLine,
+        endLine: entry.item.endLine,
+        startByteOffset: entry.item.startByteOffset,
+        endByteOffset: entry.item.endByteOffset,
+        byteLength: entry.byteLength,
+        truncated: entry.truncated,
+        evidenceBearing: entry.item.evidenceBearing,
+        contentDigest: entry.contentDigest,
+        omittedDueToBundleBudget: isOmitted,
+      };
+    });
+
+  const finalizeManifestAndRootDigest = (
+    itemIndex: BundleItemManifestEntry[],
+    omittedCount: number,
+    renderedGroupMarkdowns: ReadonlyMap<string, string>,
+    omittedSet: ReadonlySet<string>,
+  ): { manifestJson: string; totalWrittenBytes: number; verifiedCount: number } => {
+    const groupFiles = new Map<string, string>();
+    for (const [groupId, md] of renderedGroupMarkdowns.entries()) {
+      groupFiles.set(`groups/${groupId}.md`, md);
+    }
+    const itemFiles = new Map<string, string>();
+    let keptL2Bytes = 0;
+    for (const entry of redactedL2Contents) {
+      if (omittedSet.has(entry.item.itemId)) {
+        continue;
+      }
+      itemFiles.set(`items/${entry.item.itemId}.txt`, entry.content);
+      keptL2Bytes += entry.byteLength;
+    }
+    const verifiedCount = itemFiles.size;
+    const draftManifest = buildManifestObject(
+      itemIndex,
+      0,
+      omittedCount,
+      verifiedCount,
+      ZERO_DIGEST,
+    );
+    const rootDigest = computeBundleRootDigest({
+      manifestCore: extractManifestCoreForRootDigest(draftManifest),
+      condensedContent,
+      intentJson,
+      groupFiles,
+      itemFiles,
+    });
+
+    let groupsBytes = 0;
+    for (const md of groupFiles.values()) {
+      groupsBytes += utf8ByteLength(md);
+    }
+    const bodyBytesWithoutManifest = condensedBytes + intentBytes + groupsBytes + keptL2Bytes;
+
+    let manifestJson =
+      JSON.stringify(
+        buildManifestObject(itemIndex, bodyBytesWithoutManifest, omittedCount, verifiedCount, rootDigest),
+        null,
+        2,
+      ) + "\n";
+    let totalWrittenBytes = bodyBytesWithoutManifest + utf8ByteLength(manifestJson);
+    manifestJson =
+      JSON.stringify(
+        buildManifestObject(itemIndex, totalWrittenBytes, omittedCount, verifiedCount, rootDigest),
+        null,
+        2,
+      ) + "\n";
+    totalWrittenBytes = bodyBytesWithoutManifest + utf8ByteLength(manifestJson);
+    manifestJson =
+      JSON.stringify(
+        buildManifestObject(itemIndex, totalWrittenBytes, omittedCount, verifiedCount, rootDigest),
+        null,
+        2,
+      ) + "\n";
+    return { manifestJson, totalWrittenBytes, verifiedCount };
+  };
 
   // 两阶段规划整包预算（含 L0 + intent + L1 groups + manifest + L2 items），先定省略清单再渲染 L1，杜绝死链
   const omittedSet = new Set<string>();
@@ -317,39 +499,58 @@ export function materializeProgressiveContextBundle(
       groupsBytes += utf8ByteLength(md);
     }
 
-    const draftItemIndex: BundleItemManifestEntry[] = redactedL2Contents.map(({ item }) => {
-      const isOmitted = omittedSet.has(item.itemId);
-      return {
-        itemId: item.itemId,
-        groupId: item.groupId,
-        filePath: isOmitted ? null : `items/${item.itemId}.txt`,
-        kind: item.kind,
-        title: item.title,
-        startLine: item.startLine,
-        endLine: item.endLine,
-        startByteOffset: item.startByteOffset,
-        endByteOffset: item.endByteOffset,
-        byteLength: item.byteLength,
-        truncated: item.truncated,
-        omittedDueToBundleBudget: isOmitted,
-      };
-    });
+    const draftItemIndex = buildItemIndexEntries(omittedSet);
     const estManifestBytes = utf8ByteLength(
-      JSON.stringify(buildManifestObject(draftItemIndex, maxTotalBytes, omittedSet.size), null, 2) +
-        "\n",
+      JSON.stringify(
+        buildManifestObject(
+          draftItemIndex,
+          maxTotalBytes,
+          omittedSet.size,
+          redactedL2Contents.length - omittedSet.size,
+          ZERO_DIGEST,
+        ),
+        null,
+        2,
+      ) + "\n",
     );
 
     const fixedBytes = condensedBytes + intentBytes + groupsBytes + estManifestBytes;
     const nextOmittedSet = new Set<string>();
     let keptL2Bytes = 0;
 
-    for (let i = 0; i < redactedL2Contents.length; i += 1) {
-      const { item } = redactedL2Contents[i]!;
-      const itemBytes = l2BytesList[i]!;
-      if (fixedBytes + keptL2Bytes + itemBytes > maxTotalBytes) {
-        nextOmittedSet.add(item.itemId);
+    for (const entry of redactedL2Contents) {
+      if (fixedBytes + keptL2Bytes + entry.byteLength > maxTotalBytes) {
+        nextOmittedSet.add(entry.item.itemId);
       } else {
-        keptL2Bytes += itemBytes;
+        keptL2Bytes += entry.byteLength;
+      }
+    }
+
+    // 紧预算单/全 L2 合法截断保护：若预算迫使所有 L2 都被省略，但仍足以容纳至少 1 条经合法截断的
+    // 真实证据正文（>= 256 bytes）+ 最小合法固定文件，优先截断保留首条可验证 L2，绝不静默产出 0 L2。
+    if (
+      nextOmittedSet.size === redactedL2Contents.length &&
+      redactedL2Contents.length > 0
+    ) {
+      const firstEvidence = redactedL2Contents.find((e) => e.item.evidenceBearing);
+      if (firstEvidence) {
+        const minL2Quota = Math.min(
+          firstEvidence.byteLength,
+          Math.max(256, Math.floor((maxTotalBytes - estManifestBytes) * 0.2)),
+        );
+        if (minL2Quota >= 128 && maxTotalBytes - estManifestBytes - minL2Quota >= 512) {
+          const clampedBody = clampMarkdownToBytes(
+            firstEvidence.content,
+            minL2Quota,
+            `items/${firstEvidence.item.itemId}.txt`,
+          );
+          firstEvidence.content = clampedBody;
+          firstEvidence.byteLength = utf8ByteLength(clampedBody);
+          firstEvidence.truncated = true;
+          firstEvidence.contentDigest = sha256Digest(clampedBody);
+          nextOmittedSet.delete(firstEvidence.item.itemId);
+          keptL2Bytes = firstEvidence.byteLength;
+        }
       }
     }
 
@@ -380,34 +581,40 @@ export function materializeProgressiveContextBundle(
         finalGroupsBytes += utf8ByteLength(md);
       }
 
-      itemIndex = redactedL2Contents.map(({ item }) => {
-        const isOmitted = omittedSet.has(item.itemId);
-        return {
-          itemId: item.itemId,
-          groupId: item.groupId,
-          filePath: isOmitted ? null : `items/${item.itemId}.txt`,
-          kind: item.kind,
-          title: item.title,
-          startLine: item.startLine,
-          endLine: item.endLine,
-          startByteOffset: item.startByteOffset,
-          endByteOffset: item.endByteOffset,
-          byteLength: item.byteLength,
-          truncated: item.truncated,
-          omittedDueToBundleBudget: isOmitted,
-        };
-      });
+      itemIndex = buildItemIndexEntries(omittedSet);
+
+      let keptBytesNow = 0;
+      let keptCountNow = 0;
+      for (const entry of redactedL2Contents) {
+        if (!omittedSet.has(entry.item.itemId)) {
+          keptBytesNow += entry.byteLength;
+          keptCountNow += 1;
+        }
+      }
+
+      if (keptCountNow <= 0) {
+        throw new DsccError(
+          "E_NO_MATERIALIZED_L2",
+          `整包预算 maxTotalBytes (${maxTotalBytes} bytes) 过小，导致所有 L2 条目均被省略（0 条可验证正文），禁止发布空包`,
+          { details: { maxTotalBytes, totalL2Items: redactedL2Contents.length } },
+        );
+      }
 
       const preliminaryManifestBytes = utf8ByteLength(
-        JSON.stringify(buildManifestObject(itemIndex, maxTotalBytes, omittedSet.size), null, 2) + "\n",
+        JSON.stringify(
+          buildManifestObject(itemIndex, maxTotalBytes, omittedSet.size, keptCountNow, ZERO_DIGEST),
+          null,
+          2,
+        ) + "\n",
       );
 
       // 硬执行整包 maxTotalBytes 上限：若固定内容（超大单条消息等）本身已超预算，按比例合法压缩 L0/intent/L1
-      if (condensedBytes + intentBytes + finalGroupsBytes + keptL2Bytes + preliminaryManifestBytes > maxTotalBytes) {
-        const availForBodies = maxTotalBytes - preliminaryManifestBytes - keptL2Bytes - 32;
+      if (condensedBytes + intentBytes + finalGroupsBytes + keptBytesNow + preliminaryManifestBytes > maxTotalBytes) {
+        const availForBodies = maxTotalBytes - preliminaryManifestBytes - keptBytesNow - 64;
         if (availForBodies < 256) {
-          throw new Error(
-            `整包预算 maxTotalBytes (${maxTotalBytes} bytes) 过小，不足以容纳合法 manifest.json（约 ${preliminaryManifestBytes} bytes）与基础索引文件。`,
+          throw new DsccError(
+            "E_NO_MATERIALIZED_L2",
+            `整包预算 maxTotalBytes (${maxTotalBytes} bytes) 过小，不足以容纳合法 manifest.json（约 ${preliminaryManifestBytes} bytes）、基础索引与至少 1 条可验证 L2 正文`,
           );
         }
         const groupQuotaTotal =
@@ -442,27 +649,18 @@ export function materializeProgressiveContextBundle(
         }
       }
 
-      const bodyBytesWithoutManifest = condensedBytes + intentBytes + finalGroupsBytes + keptL2Bytes;
-      const preliminaryManifest = buildManifestObject(
+      let finalized = finalizeManifestAndRootDigest(
         itemIndex,
-        bodyBytesWithoutManifest,
         omittedSet.size,
+        renderedGroupMarkdowns,
+        omittedSet,
       );
-      const manifestSize = utf8ByteLength(JSON.stringify(preliminaryManifest, null, 2) + "\n");
-      totalWrittenBytes = bodyBytesWithoutManifest + manifestSize;
-      manifestJson =
-        JSON.stringify(buildManifestObject(itemIndex, totalWrittenBytes, omittedSet.size), null, 2) +
-        "\n";
-      const exactManifestBytes = utf8ByteLength(manifestJson);
-      totalWrittenBytes = bodyBytesWithoutManifest + exactManifestBytes;
-      manifestJson =
-        JSON.stringify(buildManifestObject(itemIndex, totalWrittenBytes, omittedSet.size), null, 2) +
-        "\n";
+      manifestJson = finalized.manifestJson;
+      totalWrittenBytes = finalized.totalWrittenBytes;
 
-      // 终检：若仍因数字宽度微超预算，对 condensedContent 再精确裁去差额
-      const finalTotal = bodyBytesWithoutManifest + utf8ByteLength(manifestJson);
-      if (finalTotal > maxTotalBytes) {
-        const overflow = finalTotal - maxTotalBytes + 16;
+      // 终检：若仍因数字宽度微超预算，对 condensedContent 再精确裁去差额并重算 bundleRootDigest
+      if (totalWrittenBytes > maxTotalBytes) {
+        const overflow = totalWrittenBytes - maxTotalBytes + 32;
         if (condensedBytes > overflow + 32) {
           condensedContent = clampMarkdownToBytes(
             condensedContent,
@@ -470,14 +668,19 @@ export function materializeProgressiveContextBundle(
             condensedRel,
           );
           condensedBytes = utf8ByteLength(condensedContent);
-          const adjustedBody = condensedBytes + intentBytes + finalGroupsBytes + keptL2Bytes;
-          totalWrittenBytes = adjustedBody + utf8ByteLength(manifestJson);
-          manifestJson =
-            JSON.stringify(buildManifestObject(itemIndex, totalWrittenBytes, omittedSet.size), null, 2) +
-            "\n";
-        } else {
-          throw new Error(
-            `整包预算 maxTotalBytes (${maxTotalBytes} bytes) 不足以容纳最小合法分层包（需要 ${finalTotal} bytes）。`,
+          finalized = finalizeManifestAndRootDigest(
+            itemIndex,
+            omittedSet.size,
+            renderedGroupMarkdowns,
+            omittedSet,
+          );
+          manifestJson = finalized.manifestJson;
+          totalWrittenBytes = finalized.totalWrittenBytes;
+        }
+        if (totalWrittenBytes > maxTotalBytes) {
+          throw new DsccError(
+            "E_NO_MATERIALIZED_L2",
+            `整包预算 maxTotalBytes (${maxTotalBytes} bytes) 不足以容纳最小合法分层包（需要 ${totalWrittenBytes} bytes）`,
           );
         }
       }
@@ -485,41 +688,83 @@ export function materializeProgressiveContextBundle(
     }
   }
 
-  // 所有规划校验通过后再落盘，保证失败时不破坏现有目录
-  fs.mkdirSync(groupsDir, { recursive: true });
-  fs.mkdirSync(itemsDir, { recursive: true });
+  // PR-1 Staging 原子发布 + 写后校验：先写同级临时 staging 目录（不把 staging 名写入任何 canonical 文件），
+  // 通过 verifyProgressiveContextBundle 后再原子发布，确保失败时不损坏目标目录已有有效 bundle。
+  const parentDir = path.dirname(resolvedOut);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const stagingDir = path.join(
+    parentDir,
+    `.dscc-staging-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
+  );
 
-  if (existingControlled) {
-    // 仅清理本工具管理的 ag-*.md 与 item-*.txt 旧产物
-    for (const name of fs.readdirSync(groupsDir)) {
-      if (/^ag-\d+\.md$/.test(name)) {
-        fs.rmSync(path.join(groupsDir, name), { force: true });
+  try {
+    const stagingGroupsDir = path.join(stagingDir, "groups");
+    const stagingItemsDir = path.join(stagingDir, "items");
+    fs.mkdirSync(stagingGroupsDir, { recursive: true });
+    fs.mkdirSync(stagingItemsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(stagingDir, condensedRel), condensedContent, "utf8");
+    fs.writeFileSync(path.join(stagingDir, intentRel), intentJson, "utf8");
+
+    for (const group of trace.condensed.activityGroups) {
+      const rel = `groups/${group.groupId}.md`;
+      fs.writeFileSync(path.join(stagingDir, rel), renderedGroupMarkdowns.get(group.groupId)!, "utf8");
+    }
+
+    for (const entry of redactedL2Contents) {
+      if (omittedSet.has(entry.item.itemId)) {
+        continue;
       }
+      const rel = `items/${entry.item.itemId}.txt`;
+      fs.writeFileSync(path.join(stagingDir, rel), entry.content, "utf8");
     }
-    for (const name of fs.readdirSync(itemsDir)) {
-      if (/^item-\d+\.txt$/.test(name)) {
-        fs.rmSync(path.join(itemsDir, name), { force: true });
+
+    fs.writeFileSync(path.join(stagingDir, "manifest.json"), manifestJson, "utf8");
+
+    // 写后完整复核（含 assertPublishable、每文件 SHA-256、无悬空 Read、bundleRootDigest）
+    verifyProgressiveContextBundle(stagingDir, {
+      expectedSourceDigest: trace.metadata.sourceDigest,
+      expectedParserVersion: trace.metadata.parserVersion,
+      allowUnresolvedConflicts,
+    });
+
+    if (!fs.existsSync(resolvedOut)) {
+      fs.renameSync(stagingDir, resolvedOut);
+    } else {
+      fs.mkdirSync(groupsDir, { recursive: true });
+      fs.mkdirSync(itemsDir, { recursive: true });
+
+      if (existingControlled) {
+        // 仅清理本工具管理的 ag-*.md 与 item-*.txt 旧产物，保留用户自建非托管文件
+        for (const name of fs.readdirSync(groupsDir)) {
+          if (/^ag-\d+\.md$/.test(name)) {
+            fs.rmSync(path.join(groupsDir, name), { force: true });
+          }
+        }
+        for (const name of fs.readdirSync(itemsDir)) {
+          if (/^item-\d+\.txt$/.test(name)) {
+            fs.rmSync(path.join(itemsDir, name), { force: true });
+          }
+        }
       }
+
+      fs.renameSync(path.join(stagingDir, condensedRel), path.join(resolvedOut, condensedRel));
+      fs.renameSync(path.join(stagingDir, intentRel), path.join(resolvedOut, intentRel));
+      for (const name of fs.readdirSync(stagingGroupsDir)) {
+        fs.renameSync(path.join(stagingGroupsDir, name), path.join(groupsDir, name));
+      }
+      for (const name of fs.readdirSync(stagingItemsDir)) {
+        fs.renameSync(path.join(stagingItemsDir, name), path.join(itemsDir, name));
+      }
+      // manifest.json 最后落盘，作为完整包提交点
+      fs.renameSync(path.join(stagingDir, "manifest.json"), path.join(resolvedOut, "manifest.json"));
+    }
+  } finally {
+    if (fs.existsSync(stagingDir)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
     }
   }
 
-  fs.writeFileSync(path.join(resolvedOut, condensedRel), condensedContent, "utf8");
-  fs.writeFileSync(path.join(resolvedOut, intentRel), intentJson, "utf8");
-
-  for (const group of trace.condensed.activityGroups) {
-    const rel = `groups/${group.groupId}.md`;
-    fs.writeFileSync(path.join(resolvedOut, rel), renderedGroupMarkdowns.get(group.groupId)!, "utf8");
-  }
-
-  for (const { item, content } of redactedL2Contents) {
-    if (omittedSet.has(item.itemId)) {
-      continue;
-    }
-    const rel = `items/${item.itemId}.txt`;
-    fs.writeFileSync(path.join(resolvedOut, rel), content, "utf8");
-  }
-
-  fs.writeFileSync(path.join(resolvedOut, "manifest.json"), manifestJson, "utf8");
   return JSON.parse(manifestJson) as ProgressiveContextBundleManifest;
 }
 

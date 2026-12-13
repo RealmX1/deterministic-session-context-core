@@ -10,6 +10,7 @@ import type {
   AdapterParseOutput,
 } from "../adapters/types.ts";
 import { sha256CanonicalJsonDigest, sha256Digest } from "./crypto-and-canonical-json.ts";
+import { computeNullableRatio } from "./verification-guards.ts";
 import {
   detectNoiseFlagsForChannelText,
   INJECTION_TREATMENT_USER_AUTHORED,
@@ -25,6 +26,7 @@ import {
 import {
   AGENT_AUTHORED_INTENT_CHANNELS,
   DEFAULT_PROJECTION_OPTIONS,
+  DSCC_PARSER_VERSION,
   INTENT_CHANNEL_CONFIDENCE,
   type ActivityGroup,
   type ActivityGroupNarrativeEntry,
@@ -56,7 +58,23 @@ import {
   type SessionExtractionTrace,
   type StrictIntentEvidenceProjection,
   type StrictIntentEvidenceSignal,
+  type TranscriptDialect,
 } from "./schema.ts";
+
+function inferFallbackDialect(harness: HarnessKind): TranscriptDialect {
+  switch (harness) {
+    case "claude":
+      return "claude.native.v1";
+    case "codex":
+      return "codex.rollout.v2";
+    case "antigravity":
+      return "antigravity.native.v1";
+    case "kimi":
+      return "kimi.wire.v1";
+    case "omp":
+      return "omp.session.v1";
+  }
+}
 
 export function resolveProjectionOptions(
   options?: ProjectionOptions,
@@ -1693,6 +1711,7 @@ export function buildSessionExtractionTrace(
           endByteOffset: item.sourceSpan.endByteOffset,
           byteLength: clamped.byteLength,
           truncated: clamped.truncated,
+          evidenceBearing: true,
           contentDigest: sha256Digest(clamped.content),
           content: clamped.content,
         });
@@ -1768,6 +1787,7 @@ export function buildSessionExtractionTrace(
         endByteOffset: item.sourceSpan.endByteOffset,
         byteLength: clamped.byteLength,
         truncated: clamped.truncated,
+        evidenceBearing: true,
         contentDigest: sha256Digest(clamped.content),
         content: clamped.content,
       });
@@ -1837,6 +1857,7 @@ export function buildSessionExtractionTrace(
         endByteOffset: item.sourceSpan.endByteOffset,
         byteLength: clamped.byteLength,
         truncated: clamped.truncated,
+        evidenceBearing: true,
         contentDigest: sha256Digest(clamped.content),
         content: clamped.content,
       });
@@ -1871,6 +1892,94 @@ export function buildSessionExtractionTrace(
   }
   flushOpenGroup();
 
+  // 统计有效语义条目数（排除纯系统元数据与非语义记录）
+  const semanticItems = canonicalItems.filter((item) => item.kind !== "system_event");
+  const semanticRecordCount = semanticItems.length;
+
+  // PR-1 兼容性边界：合法的纯对话/短决策会话（semanticRecordCount > 0）天然无 tool/reasoning 时，
+  // 物化一条真实、经脱敏、带原始行号/字节坐标的 source_evidence L2 条目；
+  // 绝不为空包、未知协议或纯元数据会话伪造 L2。
+  if (semanticRecordCount > 0 && level2Items.length === 0) {
+    const sections: string[] = [
+      `# Source Evidence Transcript Excerpt`,
+      `- Harness: ${parsed.harness}`,
+      `- Dialect: ${parsed.dialect ?? inferFallbackDialect(parsed.harness)}`,
+      `- Semantic Records: ${semanticRecordCount}`,
+      "",
+    ];
+    let minLine = Number.POSITIVE_INFINITY;
+    let maxLine = 0;
+    let minByte = Number.POSITIVE_INFINITY;
+    let maxByte = 0;
+    const firstSemantic = semanticItems[0]!;
+    for (const item of semanticItems) {
+      minLine = Math.min(minLine, item.sourceSpan.startLine);
+      maxLine = Math.max(maxLine, item.sourceSpan.endLine);
+      minByte = Math.min(minByte, item.sourceSpan.startByteOffset);
+      maxByte = Math.max(maxByte, item.sourceSpan.endByteOffset);
+
+      if (item.kind === "user_prompt") {
+        sections.push(`## [L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}] user_prompt (${item.authorship})`);
+        sections.push(item.text);
+        sections.push("");
+      } else if (item.kind === "assistant_message") {
+        sections.push(`## [L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}] assistant_message (${item.tier})`);
+        sections.push(item.text);
+        sections.push("");
+      } else if (item.kind === "structured_user_decision") {
+        sections.push(`## [L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}] structured_user_decision (${item.decisionToolName} · ${item.resolutionState})`);
+        for (const q of item.questions) {
+          sections.push(`- Q: ${q.questionText}`);
+          if (q.selectedOptionLabels.length > 0) {
+            sections.push(`  - Selected: ${q.selectedOptionLabels.join("; ")}`);
+          }
+          if (q.freeTextNote) {
+            sections.push(`  - Note: ${q.freeTextNote}`);
+          } else if (q.rawAnswerText) {
+            sections.push(`  - RawAnswer: ${q.rawAnswerText}`);
+          }
+        }
+        sections.push("");
+      } else if (item.kind === "plan_lifecycle_event") {
+        sections.push(`## [L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}] plan_lifecycle_event (${item.stage})`);
+        sections.push(item.followupInstructionText ?? item.planText ?? item.approvalEvidence ?? "(plan event)");
+        sections.push("");
+      } else if (item.kind === "tool_rejection_event") {
+        sections.push(`## [L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}] tool_rejection_event (${item.toolName})`);
+        sections.push(item.rejectionText);
+        sections.push("");
+      }
+    }
+    const rawEvidenceBody = maybeRedact(sections.join("\n").trim() + "\n", options.redactSecrets, []);
+    const startByte = Number.isFinite(minByte) ? minByte : 0;
+    const endByte = Math.max(startByte, maxByte);
+    const clamped = clampLevel2Content(
+      rawEvidenceBody,
+      options.level2ItemMaxBytes,
+      startByte,
+      endByte,
+    );
+    level2Seq += 1;
+    const evidenceItemId = `item-${String(level2Seq).padStart(3, "0")}`;
+    level2Items.push({
+      itemId: evidenceItemId,
+      groupId: "source-evidence",
+      sourceItemId: firstSemantic.id,
+      kind: "source_evidence",
+      title: `Source Evidence (${semanticRecordCount} semantic records, L${minLine}-L${maxLine})`,
+      timestampIso: firstSemantic.timestampIso,
+      startLine: Number.isFinite(minLine) ? minLine : 1,
+      endLine: Math.max(1, maxLine),
+      startByteOffset: startByte,
+      endByteOffset: endByte,
+      byteLength: clamped.byteLength,
+      truncated: clamped.truncated,
+      evidenceBearing: true,
+      contentDigest: sha256Digest(clamped.content),
+      content: clamped.content,
+    });
+  }
+
   const activityGroupsById: Record<string, ActivityGroup> = {};
   for (const g of activityGroups) {
     activityGroupsById[g.groupId] = g;
@@ -1896,7 +2005,8 @@ export function buildSessionExtractionTrace(
     options,
   );
 
-  const rawTotalBytes = rawLines.reduce((acc, l) => acc + l.byteLength, 0);
+  const rawTotalBytes =
+    parsed.rawInputBytes ?? rawLines.reduce((acc, l) => acc + l.byteLength, 0);
   const condensedMarkdownBytes = utf8ByteLength(renderedMarkdown);
   const removedRecordCount = rawLines.filter(
     (l) =>
@@ -1914,6 +2024,21 @@ export function buildSessionExtractionTrace(
   const level0PrimaryItemCount = level0Entries.filter(
     (e) => e.entryKind === "canonical_item",
   ).length;
+  const usableL2ItemCount = level2Items.filter((it) => it.evidenceBearing).length;
+  const eligibleRawLineCount = rawLines.filter((l) => !l.parseError).length;
+  const mappedSemanticLineCount = rawLines.filter(
+    (l) => !l.parseError && l.canonicalItemIds.length > 0 && l.disposition !== "removed_noise_or_meta" && l.disposition !== "removed_duplicate_envelope",
+  ).length;
+  const semanticCoverageRatio = computeNullableRatio(
+    mappedSemanticLineCount,
+    eligibleRawLineCount,
+    "no_eligible_records",
+  ).value;
+  const usableL2Ratio = computeNullableRatio(
+    usableL2ItemCount,
+    level2Items.length,
+    "no_materialized_l2_items",
+  ).value;
 
   const condensed: CondensedContextProjection = {
     options,
@@ -1924,12 +2049,16 @@ export function buildSessionExtractionTrace(
     stats: {
       rawLineCount: rawLines.length,
       rawTotalBytes,
+      semanticRecordCount,
       level0EntryCount: level0Entries.length,
       level0PrimaryItemCount,
       activityGroupCount: activityGroups.length,
       level1NarrativeCount,
       level1SkeletonCount,
       level2ItemCount: level2Items.length,
+      usableL2ItemCount,
+      semanticCoverage: semanticCoverageRatio,
+      usableL2Ratio,
       removedRecordCount,
       condensedMarkdownBytes,
       compressionRatio:
@@ -1963,10 +2092,23 @@ export function buildSessionExtractionTrace(
     .map((l) => l.timestampIso)
     .filter((t): t is string => Boolean(t));
 
+  const resolvedDialect = parsed.dialect ?? inferFallbackDialect(parsed.harness);
+  const resolvedSourceDigest =
+    parsed.sourceDigest ??
+    sha256CanonicalJsonDigest([
+      "fallback-source-digest/v2",
+      parsed.harness,
+      resolvedDialect,
+      rawLines.map((l) => [l.lineNumber, l.byteLength, l.rawPreview]),
+    ]);
+
   return {
     schemaVersion: "1.0",
     metadata: {
       harness: parsed.harness,
+      dialect: resolvedDialect,
+      parserVersion: DSCC_PARSER_VERSION,
+      sourceDigest: resolvedSourceDigest,
       sessionId: parsed.sessionId,
       cwd: parsed.cwd,
       gitBranch: parsed.gitBranch,
@@ -1975,6 +2117,8 @@ export function buildSessionExtractionTrace(
       startedAtIso: timestamps[0] ?? null,
       endedAtIso: timestamps[timestamps.length - 1] ?? null,
       knownStructuralGaps: effectiveKnownStructuralGaps,
+      diagnostics: [...(parsed.diagnostics ?? [])],
+      unresolvedSourceConflicts: [...(parsed.unresolvedSourceConflicts ?? [])],
     },
     options,
     rawLines,

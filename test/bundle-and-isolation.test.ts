@@ -4,13 +4,23 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { parseTranscriptWithAdapter } from "../src/adapters/detect-harness.ts";
+import {
+  detectDialectFromJsonl,
+  detectHarnessFromJsonl,
+  parseTranscriptWithAdapter,
+} from "../src/adapters/detect-harness.ts";
 import {
   inspectProgressiveContextBundle,
   materializeProgressiveContextBundle,
 } from "../src/bundle/progressive-context-bundle.ts";
+import {
+  verifyCompletionMarker,
+  verifyProgressiveContextBundle,
+} from "../src/bundle/verify-bundle.ts";
 import { discoverLocalHarnessSessions, runCli } from "../src/cli/index.ts";
+import { isDsccError } from "../src/core/errors.ts";
 import { buildSessionExtractionTrace } from "../src/core/timeline-and-projections.ts";
+import { assertPublishable } from "../src/core/verification-guards.ts";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -310,6 +320,284 @@ test("RVF 回归：落盘安全边界（拒绝未脱敏、清旧残留、路径�
     const codexHit = discovered.find((d) => d.harness === "codex");
     assert.ok(codexHit);
     assert.equal(codexHit.sessionIdHint, fakeUuid);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PR-1 Fail-Fast 闸门：unknown_dialect、退出码 0/2/3/4/5、Claude 认证故障诊断、Staging 保护与旧版 v1 空包拒绝", () => {
+  // 1. 内容优先嗅探：未知 envelope 即使携带 .claude/.codex/antigravity 路径提示也必须返回 unknown_dialect
+  const unknownEnvelope = JSON.stringify({ event: "custom_unmapped", payload: { x: 1 } }) + "\n";
+  assert.equal(detectDialectFromJsonl(unknownEnvelope, "/Users/a/.claude/projects/x.jsonl"), "unknown_dialect");
+  assert.equal(detectHarnessFromJsonl(unknownEnvelope, "/Users/a/.codex/sessions/x.jsonl"), "unknown_dialect");
+  assert.equal(detectHarnessFromJsonl(unknownEnvelope, "/Users/a/antigravity/transcript_full.jsonl"), "unknown_dialect");
+
+  assert.throws(
+    () => parseTranscriptWithAdapter("", "auto", "/tmp/empty.jsonl"),
+    (err) => isDsccError(err) && err.code === "E_EMPTY_INPUT" && err.exitCode === 3,
+  );
+  assert.throws(
+    () => parseTranscriptWithAdapter("[]\n", "auto", "/tmp/arr.jsonl"),
+    (err) => isDsccError(err) && err.code === "E_NO_RECORDS" && err.exitCode === 3,
+  );
+  assert.throws(
+    () => parseTranscriptWithAdapter(unknownEnvelope, "codex", "/tmp/unknown.jsonl"),
+    (err) => isDsccError(err) && err.code === "E_UNKNOWN_DIALECT" && err.exitCode === 3,
+  );
+
+  // 2. assertPublishable 7 项分支完整验证
+  assert.throws(
+    () => assertPublishable(0, 0, 0, { level2ItemCount: 0, omittedLevel2ItemCount: 0 }, 0, 0),
+    (err) => isDsccError(err) && err.code === "E_EMPTY_INPUT" && err.exitCode === 3,
+  );
+  assert.throws(
+    () => assertPublishable(10, 0, 0, { level2ItemCount: 0, omittedLevel2ItemCount: 0 }, 0, 0),
+    (err) => isDsccError(err) && err.code === "E_NO_RECORDS" && err.exitCode === 3,
+  );
+  assert.throws(
+    () => assertPublishable(10, 1, 0, { level2ItemCount: 0, omittedLevel2ItemCount: 0 }, 0, 0),
+    (err) => isDsccError(err) && err.code === "E_NO_SEMANTIC_RECORDS" && err.exitCode === 3,
+  );
+  assert.throws(
+    () => assertPublishable(10, 1, 1, { level2ItemCount: 0, omittedLevel2ItemCount: 0 }, 0, 0),
+    (err) => isDsccError(err) && err.code === "E_EMPTY_L2" && err.exitCode === 4,
+  );
+  assert.throws(
+    () => assertPublishable(10, 1, 1, { level2ItemCount: 2, omittedLevel2ItemCount: 0 }, 1, 1),
+    (err) => isDsccError(err) && err.code === "E_INDEX_MISMATCH" && err.exitCode === 4,
+  );
+  assert.throws(
+    () => assertPublishable(10, 1, 1, { level2ItemCount: 1, omittedLevel2ItemCount: 1 }, 1, 0),
+    (err) => isDsccError(err) && err.code === "E_NO_MATERIALIZED_L2" && err.exitCode === 4,
+  );
+  assert.throws(
+    () => assertPublishable(10, 1, 1, { level2ItemCount: 2, omittedLevel2ItemCount: 0 }, 2, 1),
+    (err) => isDsccError(err) && err.code === "E_BODY_COUNT_MISMATCH" && err.exitCode === 4,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dscc-pr1-"));
+  try {
+    // 3. Claude stream-json 认证失败样本：识别诊断、CLI 返回 exit 3 且不写 manifest.json
+    const claudeAuthErrFile = path.join(tmpDir, "claude-auth-err.stdout");
+    const claudeAuthOutDir = path.join(tmpDir, "claude-auth-bundle");
+    fs.writeFileSync(
+      claudeAuthErrFile,
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        result: "Not logged in · Please run /login",
+        session_id: "sess-claude-auth-err",
+        terminal_reason: "api_error",
+      }) + "\n",
+      "utf8",
+    );
+    const parsedAuthErr = parseTranscriptWithAdapter(
+      fs.readFileSync(claudeAuthErrFile, "utf8"),
+      "auto",
+      claudeAuthErrFile,
+    );
+    assert.equal(parsedAuthErr.dialect, "claude.stream-json.v1");
+    assert.equal(parsedAuthErr.diagnostics?.[0]?.code, "harness_unavailable");
+    assert.equal(parsedAuthErr.diagnostics?.[0]?.subcode, "authentication_required");
+
+    assert.equal(
+      runCli(["materialize-bundle", "--input", claudeAuthErrFile, "--out-dir", claudeAuthOutDir]),
+      3,
+    );
+    assert.equal(fs.existsSync(path.join(claudeAuthOutDir, "manifest.json")), false);
+
+    // 4. 空输入、[]\n、未知协议 CLI 均返回 exit 3 且不写 manifest
+    const arrFile = path.join(tmpDir, "arr.jsonl");
+    fs.writeFileSync(arrFile, "[]\n", "utf8");
+    assert.equal(
+      runCli(["materialize-bundle", "--input", arrFile, "--out-dir", path.join(tmpDir, "arr-out")]),
+      3,
+    );
+
+    const unknownFile = path.join(tmpDir, "unknown.jsonl");
+    fs.writeFileSync(unknownFile, unknownEnvelope, "utf8");
+    assert.equal(
+      runCli([
+        "materialize-bundle",
+        "--input",
+        unknownFile,
+        "--harness",
+        "codex",
+        "--out-dir",
+        path.join(tmpDir, "unknown-out"),
+      ]),
+      3,
+    );
+
+    // 5. 合法 v2.0 bundle 落盘 + verify-bundle 通过 + staging 失败不破坏既有有效 bundle
+    const validFile = path.join(tmpDir, "valid.jsonl");
+    const validJsonl = [
+      {
+        type: "user",
+        uuid: "u1",
+        sessionId: "sess-pr1-valid",
+        origin: { kind: "human" },
+        timestamp: "2026-12-12T01:00:00Z",
+        message: { role: "user", content: "核验 v2 bundle 发布与校验流程。" },
+      },
+      {
+        type: "assistant",
+        uuid: "a1",
+        timestamp: "2026-12-12T01:00:01Z",
+        message: {
+          id: "m1",
+          content: [
+            { type: "tool_use", id: "t1", name: "Read", input: { file_path: "src/core/errors.ts" } },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "u2",
+        timestamp: "2026-12-12T01:00:02Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "t1", content: "export class DsccError {}" }],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "a2",
+        timestamp: "2026-12-12T01:00:03Z",
+        message: { id: "m2", content: [{ type: "text", text: "校验完成。" }] },
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n");
+    fs.writeFileSync(validFile, validJsonl, "utf8");
+
+    const validBundleDir = path.join(tmpDir, "valid-bundle");
+    const parsedValid = parseTranscriptWithAdapter(validJsonl, "claude", validFile);
+    const traceValid = buildSessionExtractionTrace(parsedValid);
+    const manifest = materializeProgressiveContextBundle(traceValid, validBundleDir);
+    assert.equal(manifest.schemaVersion, "2.0");
+    assert.equal(manifest.verifiedLevel2BodyCount, 1);
+
+    // CLI verify-bundle 通过（exit 0）
+    assert.equal(
+      runCli([
+        "verify-bundle",
+        "--bundle-dir",
+        validBundleDir,
+        "--expected-source-digest",
+        manifest.sourceDigest,
+      ]),
+      0,
+    );
+
+    // 用极端过小预算覆盖已有有效目录 → 抛 E_NO_MATERIALIZED_L2 (exit 4)，但原目录完好无损且无 staging 残留
+    assert.equal(
+      runCli([
+        "materialize-bundle",
+        "--input",
+        validFile,
+        "--out-dir",
+        validBundleDir,
+        "--max-total-bytes",
+        "128",
+      ]),
+      4,
+    );
+    const postFailVerify = verifyProgressiveContextBundle(validBundleDir);
+    assert.equal(postFailVerify.bundleRootDigest, manifest.bundleRootDigest);
+    assert.equal(
+      fs.readdirSync(tmpDir).some((n) => n.startsWith(".dscc-staging-")),
+      false,
+    );
+
+    // 未解决来源冲突默认返回 exit 5
+    const conflictTrace = {
+      ...traceValid,
+      metadata: {
+        ...traceValid.metadata,
+        unresolvedSourceConflicts: [
+          {
+            conflictId: "conflict-1",
+            kind: "terminal_state_mismatch" as const,
+            severity: "error" as const,
+            resolved: false,
+            summary: "stdout=DONE vs native=CANCELED",
+            conversationId: "conv-1",
+            stepIndex: 36,
+            sources: [
+              { sourceKind: "stdout", state: "DONE", sourceRefs: ["stdout:L68"] },
+              { sourceKind: "native", state: "CANCELED", sourceRefs: ["native:L37"] },
+            ],
+          },
+        ],
+      },
+    };
+    assert.throws(
+      () => materializeProgressiveContextBundle(conflictTrace, path.join(tmpDir, "conflict-out")),
+      (err) => isDsccError(err) && err.code === "E_UNRESOLVED_SOURCE_CONFLICT" && err.exitCode === 5,
+    );
+
+    // 6. 旧版 v1 空包与旧版 v1 .complete.json 必须 100% 拒绝（E_LEGACY_CACHE_REJECTED, exit 4）
+    const legacyV1Dir = path.join(tmpDir, "legacy-v1-empty");
+    fs.mkdirSync(path.join(legacyV1Dir, "groups"), { recursive: true });
+    fs.mkdirSync(path.join(legacyV1Dir, "items"), { recursive: true });
+    fs.writeFileSync(path.join(legacyV1Dir, "00-condensed-context.md"), "# empty\n", "utf8");
+    fs.writeFileSync(path.join(legacyV1Dir, "01-intent-evidence.json"), '{"signals":[]}\n', "utf8");
+    fs.writeFileSync(
+      path.join(legacyV1Dir, "manifest.json"),
+      JSON.stringify({
+        schemaVersion: "1.0",
+        harness: "claude",
+        stats: { rawLineCount: 10, rawTotalBytes: 1000, level2ItemCount: 0, omittedLevel2ItemCount: 0 },
+        groupIndex: [],
+        itemIndex: [],
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () => verifyProgressiveContextBundle(legacyV1Dir),
+      (err) => isDsccError(err) && err.code === "E_LEGACY_CACHE_REJECTED" && err.exitCode === 4,
+    );
+    assert.equal(runCli(["verify-bundle", "--bundle-dir", legacyV1Dir]), 4);
+    assert.throws(
+      () => verifyCompletionMarker({ schemaVersion: "1.0", status: "complete" }, validBundleDir),
+      (err) => isDsccError(err) && err.code === "E_LEGACY_CACHE_REJECTED" && err.exitCode === 4,
+    );
+
+    // v2 合法 .complete.json 应校验通过
+    const markerReport = verifyCompletionMarker(
+      {
+        schemaVersion: "2.0",
+        parserVersion: manifest.parserVersion,
+        sourceDigest: manifest.sourceDigest,
+        bundleRootDigest: manifest.bundleRootDigest,
+      },
+      validBundleDir,
+    );
+    assert.equal(markerReport.ok, true);
+
+    // 7. 篡改 L2 正文必须触发 E_DIGEST_MISMATCH (exit 4)
+    const tamperedDir = path.join(tmpDir, "tampered-bundle");
+    fs.cpSync(validBundleDir, tamperedDir, { recursive: true });
+    fs.appendFileSync(path.join(tamperedDir, "items", "item-001.txt"), "\nTAMPERED\n", "utf8");
+    assert.throws(
+      () => verifyProgressiveContextBundle(tamperedDir),
+      (err) => isDsccError(err) && err.code === "E_DIGEST_MISMATCH" && err.exitCode === 4,
+    );
+
+    // 8. 注入悬空 Read 指针必须触发 E_DANGLING_REFERENCE (exit 4)
+    const danglingDir = path.join(tmpDir, "dangling-bundle");
+    fs.cpSync(validBundleDir, danglingDir, { recursive: true });
+    fs.appendFileSync(
+      path.join(danglingDir, "groups", "ag-001.md"),
+      '\n- broken: Read("items/item-999.txt")\n',
+      "utf8",
+    );
+    assert.throws(
+      () => verifyProgressiveContextBundle(danglingDir),
+      (err) => isDsccError(err) && err.code === "E_DANGLING_REFERENCE" && err.exitCode === 4,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

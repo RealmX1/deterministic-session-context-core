@@ -22,7 +22,9 @@ import {
   inspectProgressiveContextBundle,
   materializeProgressiveContextBundle,
 } from "../bundle/progressive-context-bundle.ts";
-import type { HarnessKind, ProjectionOptions } from "../core/schema.ts";
+import { verifyProgressiveContextBundle } from "../bundle/verify-bundle.ts";
+import { isDsccError } from "../core/errors.ts";
+import type { Digest, HarnessKind, ProjectionOptions } from "../core/schema.ts";
 import { buildSessionExtractionTrace } from "../core/timeline-and-projections.ts";
 
 export interface DiscoveredLocalSession {
@@ -266,6 +268,10 @@ const STRICT_VALUE_FLAGS = new Set<string>([
   "search",
   "limit-per-harness",
   "max-total-bytes",
+  "source-uri",
+  "generated-at",
+  "expected-source-digest",
+  "expected-parser-version",
 ]);
 
 // 布尔开关支持裸写法（--redact）、空格赋值（--redact false）与等号赋值（--redact=false）
@@ -274,6 +280,7 @@ const BOOL_FLAGS = new Set<string>([
   "hide-programmatic",
   "drop-pure-ack",
   "redact",
+  "allow-unresolved-conflicts",
   "help",
 ]);
 
@@ -386,7 +393,11 @@ function printUsage(): void {
     "",
     "  materialize-bundle --input <jsonl> --out-dir <dir> [--harness auto|...]",
     "                     [--keep-substantive-in-level0 true|false] [--max-total-bytes N]",
-    "                     （强制启用 secrets 脱敏）",
+    "                     [--source-uri <uri>] [--generated-at <iso>]",
+    "                     [--allow-unresolved-conflicts true|false]（强制启用 secrets 脱敏）",
+    "",
+    "  verify-bundle --bundle-dir <dir> [--expected-source-digest sha256:...]",
+    "                [--expected-parser-version <ver>] [--allow-unresolved-conflicts true|false]",
     "",
     "  inspect-bundle --bundle-dir <dir>",
     "                 (--level condensed|intent | --group <ag-id> | --item <item-id> [--offset N --limit M] | --search <query>)",
@@ -490,6 +501,7 @@ export function runCli(argv: readonly string[]): number {
         hideProgrammaticInjectionsInCondensed: hideProg.value,
         dropPureAcknowledgementsInCondensed: dropAck.value,
         redactSecrets: redact.value,
+        canonicalSourceUri: flags["source-uri"] ?? null,
       };
 
       const parsed = parseTranscriptWithAdapter(raw, harnessRes.value, inputPath);
@@ -580,19 +592,63 @@ export function runCli(argv: readonly string[]): number {
         maxTotalBytes = parsedMax.value;
       }
 
+      const allowUnresolved = parseStrictBoolFlag(
+        flags["allow-unresolved-conflicts"],
+        "allow-unresolved-conflicts",
+        false,
+      );
+      if (!allowUnresolved.ok) {
+        process.stderr.write(`${allowUnresolved.error}\n`);
+        return 2;
+      }
+
       const raw = fs.readFileSync(inputPath, "utf8");
       const options: ProjectionOptions = {
         keepSubstantiveMidTurnInLevel0: keepSub.value,
         hideProgrammaticInjectionsInCondensed: hideProg.value,
         dropPureAcknowledgementsInCondensed: dropAck.value,
         redactSecrets: true,
+        canonicalSourceUri: flags["source-uri"] ?? null,
       };
       const parsed = parseTranscriptWithAdapter(raw, harnessRes.value, inputPath);
       const trace = buildSessionExtractionTrace(parsed, options);
       const manifest = materializeProgressiveContextBundle(trace, outDir, {
         maxTotalBytes,
+        generatedAtIso: flags["generated-at"],
+        allowUnresolvedConflicts: allowUnresolved.value,
       });
       process.stdout.write(JSON.stringify(manifest, null, 2) + "\n");
+      return 0;
+    }
+
+    if (command === "verify-bundle") {
+      const bundleDir = flags["bundle-dir"];
+      if (!bundleDir) {
+        process.stderr.write("错误：verify-bundle 必须提供 --bundle-dir <dir>\n");
+        return 2;
+      }
+      const allowUnresolved = parseStrictBoolFlag(
+        flags["allow-unresolved-conflicts"],
+        "allow-unresolved-conflicts",
+        false,
+      );
+      if (!allowUnresolved.ok) {
+        process.stderr.write(`${allowUnresolved.error}\n`);
+        return 2;
+      }
+      const expectedSourceDigest = flags["expected-source-digest"];
+      if (expectedSourceDigest && !/^sha256:[0-9a-f]{64}$/.test(expectedSourceDigest)) {
+        process.stderr.write(
+          `错误：--expected-source-digest 格式必须为 sha256:<64位小写hex>（收到 "${expectedSourceDigest}"）\n`,
+        );
+        return 2;
+      }
+      const report = verifyProgressiveContextBundle(bundleDir, {
+        expectedSourceDigest: expectedSourceDigest as Digest | undefined,
+        expectedParserVersion: flags["expected-parser-version"],
+        allowUnresolvedConflicts: allowUnresolved.value,
+      });
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
       return 0;
     }
 
@@ -668,6 +724,9 @@ export function runCli(argv: readonly string[]): number {
     return 2;
   } catch (err) {
     process.stderr.write(`执行失败：${err instanceof Error ? err.message : String(err)}\n`);
+    if (isDsccError(err)) {
+      return err.exitCode;
+    }
     return 1;
   }
 }

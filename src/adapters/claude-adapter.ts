@@ -8,9 +8,11 @@ import {
   parseProgrammaticPromptInjectionProvenanceBlock,
 } from "../core/redaction-and-noise.ts";
 import type {
+  AdapterDiagnostic,
   RawJsonlLineRecord,
   StructuredDecisionQuestion,
   StructuredDecisionResolutionState,
+  TranscriptDialect,
 } from "../core/schema.ts";
 import {
   asString,
@@ -345,6 +347,8 @@ export function parseClaudeTranscript(
   }
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
+  const diagnostics: AdapterDiagnostic[] = [];
+  let sawStreamJsonEnvelope = false;
 
   let sessionId: string | null = null;
   let cwd: string | null = null;
@@ -367,13 +371,16 @@ export function parseClaudeTranscript(
     rawLines.push(rawRec);
 
     if (!sessionId) {
-      sessionId = asString(val.sessionId);
+      sessionId = asString(val.sessionId) ?? asString(val.session_id);
     }
     if (!cwd) {
       cwd = asString(val.cwd);
     }
     if (!gitBranch) {
       gitBranch = asString(val.gitBranch);
+    }
+    if (!modelId && typeof val.model === "string") {
+      modelId = asString(val.model);
     }
 
     if (type === "assistant" && val.isSidechain !== true) {
@@ -512,6 +519,78 @@ export function parseClaudeTranscript(
         sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });
+      continue;
+    }
+
+    if (type === "system" && val.subtype === "init") {
+      sawStreamJsonEnvelope = true;
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "claude_stream_json_init";
+      rawRec.dispositionDetail = "Claude Code stream-json 会话初始化元数据";
+      continue;
+    }
+
+    if (type === "result") {
+      sawStreamJsonEnvelope = true;
+      const isError = val.is_error === true;
+      const terminalReason = asString(val.terminal_reason);
+      const subtype = asString(val.subtype);
+      const resultText = asString(val.result) ?? "";
+      const authPattern =
+        /not logged in|please run \/login|authentication[_ ]required|login required|unauthorized|invalid api key|oauth/i;
+
+      if (isError) {
+        const isAuthFailure =
+          authPattern.test(resultText) || terminalReason === "authentication_required";
+        const subcode = isAuthFailure
+          ? "authentication_required"
+          : (terminalReason ?? subtype ?? "result_error");
+        diagnostics.push({
+          code: "harness_unavailable",
+          subcode,
+          severity: "error",
+          message: isAuthFailure
+            ? `Claude Code 认证不可用：${resultText || "authentication required"}`
+            : `Claude Code stream-json 返回终态错误 (${subcode})：${resultText || "unknown error"}`,
+          lineNumbers: [line.lineNumber],
+          details: {
+            terminalReason,
+            subtype,
+            isError: true,
+            resultExcerpt: resultText.slice(0, 300),
+          },
+        });
+        rawRec.disposition = "removed_noise_or_meta";
+        rawRec.dispositionReason = `claude_harness_unavailable:${subcode}`;
+        rawRec.dispositionDetail = isAuthFailure
+          ? "Claude Code 认证失败（harness_unavailable / authentication_required），不可作为正常会话评分"
+          : `Claude Code stream-json 终态错误 (${subcode})`;
+        continue;
+      }
+
+      if (resultText.trim()) {
+        const trimmed = resultText.trim();
+        const duplicateOfLastAssistant = draftItems.some(
+          (item) => item.kind === "assistant_message" && item.text.trim() === trimmed,
+        );
+        if (!duplicateOfLastAssistant) {
+          draftItems.push({
+            kind: "assistant_message",
+            timestampIso: ts,
+            text: trimmed,
+            nativePhase: "final_answer",
+            accompaniedToolNames: [],
+            precedesDecisionTool: false,
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
+            rawLineNumbers: [line.lineNumber],
+          });
+          continue;
+        }
+      }
+
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "claude_stream_json_result_envelope";
+      rawRec.dispositionDetail = "Claude Code stream-json 结果封装（正文已在前序消息记录）";
       continue;
     }
 
@@ -990,14 +1069,20 @@ export function parseClaudeTranscript(
   // 按原始起始行号排序，保证时间线与转录严格一致
   draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);
 
+  const dialect: TranscriptDialect = sawStreamJsonEnvelope
+    ? "claude.stream-json.v1"
+    : "claude.native.v1";
+
   return {
     harness: "claude",
+    dialect,
     sessionId,
     cwd,
     gitBranch,
     modelId,
     sourceFile,
     knownStructuralGaps: [],
+    diagnostics,
     rawLines,
     draftItems,
   };

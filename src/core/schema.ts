@@ -5,7 +5,55 @@
 
 export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
 
+export const DSCC_PARSER_VERSION = "2.0.0";
+
+export type TranscriptDialect =
+  | "claude.native.v1"
+  | "claude.stream-json.v1"
+  | "codex.rollout.v2"
+  | "codex.exec-json.v1"
+  | "antigravity.native.v1"
+  | "antigravity.stream-json.v1"
+  | "kimi.wire.v1"
+  | "omp.session.v1"
+  | "unknown_dialect";
+
 export type Digest = `sha256:${string}`;
+
+export interface AdapterDiagnostic {
+  code:
+    | "harness_unavailable"
+    | "unknown_dialect"
+    | "source_conflict"
+    | "parse_warning"
+    | "incomplete_step"
+    | "capability_denial";
+  subcode?: string | null;
+  severity: "info" | "warning" | "error";
+  message: string;
+  lineNumbers?: number[];
+  details?: Record<string, unknown>;
+}
+
+export interface SourceConflictRecord {
+  conflictId: string;
+  kind:
+    | "terminal_state_mismatch"
+    | "session_id_mismatch"
+    | "step_key_reuse"
+    | "incompatible_step_terminals"
+    | "missing_required_source";
+  severity: "warning" | "error";
+  resolved: boolean;
+  summary: string;
+  conversationId: string | null;
+  stepIndex: number | null;
+  sources: Array<{
+    sourceKind: string;
+    state: string;
+    sourceRefs: string[];
+  }>;
+}
 
 export type AssistantTier =
   | "turn_final_response"
@@ -309,7 +357,7 @@ export interface Level2HeavyItem {
   itemId: string;
   groupId: string;
   sourceItemId: string;
-  kind: "tool_step" | "reasoning_block" | "narrative_overflow";
+  kind: "tool_step" | "reasoning_block" | "narrative_overflow" | "source_evidence";
   title: string;
   timestampIso: string | null;
   startLine: number;
@@ -318,6 +366,8 @@ export interface Level2HeavyItem {
   endByteOffset: number;
   byteLength: number;
   truncated: boolean;
+  /** 是否承载可验证的实际证据正文（占位符禁止产出 L2）。 */
+  evidenceBearing: boolean;
   /** 与落盘 UTF-8 正文逐字节一致的 SHA-256 摘要。 */
   contentDigest: Digest;
   content: string;
@@ -403,12 +453,20 @@ export interface DocumentReaderProjection {
 export interface CondensedContextStats {
   rawLineCount: number;
   rawTotalBytes: number;
+  /** 有效提取出的语义记录总数（排除纯元数据、重复封装与占位符）。 */
+  semanticRecordCount: number;
   level0EntryCount: number;
   level0PrimaryItemCount: number;
   activityGroupCount: number;
   level1NarrativeCount: number;
   level1SkeletonCount: number;
   level2ItemCount: number;
+  /** 实际承载可验证证据的 L2 项数量。 */
+  usableL2ItemCount: number;
+  /** 语义覆盖率；可映射语义分母为 0 时为 null，禁止默认为 1。 */
+  semanticCoverage: number | null;
+  /** 有效 L2 占比；L2 总数为 0 时为 null，禁止默认为 1。 */
+  usableL2Ratio: number | null;
   removedRecordCount: number;
   condensedMarkdownBytes: number;
   compressionRatio: number;
@@ -490,6 +548,9 @@ export interface LegacyKanbanComparisonProjection {
 
 export interface SessionMetadata {
   harness: HarnessKind;
+  dialect: TranscriptDialect;
+  parserVersion: string;
+  sourceDigest: Digest;
   sessionId: string | null;
   cwd: string | null;
   gitBranch: string | null;
@@ -498,6 +559,8 @@ export interface SessionMetadata {
   startedAtIso: string | null;
   endedAtIso: string | null;
   knownStructuralGaps: string[];
+  diagnostics: AdapterDiagnostic[];
+  unresolvedSourceConflicts: SourceConflictRecord[];
 }
 
 export interface SessionExtractionTrace {

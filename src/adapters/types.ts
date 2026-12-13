@@ -3,14 +3,18 @@
  */
 
 import type {
+  AdapterDiagnostic,
+  Digest,
   HarnessKind,
   PlanLifecycleStage,
   RawJsonlLineRecord,
   RawRecordDisposition,
+  SourceConflictRecord,
   SourceSpan,
   StructuredDecisionQuestion,
   StructuredDecisionResolutionState,
   ToolKind,
+  TranscriptDialect,
 } from "../core/schema.ts";
 
 export interface ParsedJsonlLine {
@@ -138,12 +142,17 @@ export interface AdapterLineHint {
 
 export interface AdapterParseOutput {
   harness: HarnessKind;
+  dialect?: TranscriptDialect;
+  sourceDigest?: Digest;
+  rawInputBytes?: number;
   sessionId: string | null;
   cwd: string | null;
   gitBranch: string | null;
   modelId: string | null;
   sourceFile: string;
   knownStructuralGaps: string[];
+  diagnostics?: AdapterDiagnostic[];
+  unresolvedSourceConflicts?: SourceConflictRecord[];
   rawLines: RawJsonlLineRecord[];
   draftItems: AdapterDraftItem[];
 }
