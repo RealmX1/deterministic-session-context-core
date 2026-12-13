@@ -404,3 +404,33 @@ export function assertProtectedEventsPreserved(
     );
   }
 }
+
+/** PR-5 / F08 标识符完整性守卫：确认已知合法路径与代码符号在脱敏后逐字节完好。 */
+export function assertKnownIdentifiersPreserved(
+  redactedText: string,
+  protectedIdentifiers: readonly string[],
+): void {
+  const corrupted = protectedIdentifiers.filter((id) => !redactedText.includes(id));
+  if (corrupted.length > 0) {
+    throw new DsccError(
+      "E_IDENTIFIER_CORRUPTED",
+      `脱敏损坏了已知合法路径或符号（${corrupted.join(", ")}）`,
+      { details: { corruptedIdentifiers: corrupted } },
+    );
+  }
+}
+
+/** PR-5 / F08 凭据零泄漏守卫：确认脱敏产物中无明文凭据残留。 */
+export function assertNoSecretLeaks(
+  redactedText: string,
+  forbiddenSecretSubstrings: readonly string[],
+): void {
+  const leaked = forbiddenSecretSubstrings.filter((secret) => redactedText.includes(secret));
+  if (leaked.length > 0) {
+    throw new DsccError(
+      "E_SECRET_LEAK",
+      `脱敏产物中检测到 ${leaked.length} 处明文凭据残留`,
+      { details: { leakedCount: leaked.length } },
+    );
+  }
+}

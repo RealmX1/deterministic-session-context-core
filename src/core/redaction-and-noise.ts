@@ -32,24 +32,82 @@ export function stableShortHashHex(input: string): string {
   return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
 }
 
-// ---------------- Secrets 脱敏（强制执行） ----------------
+// ---------------- Secrets 脱敏（PR-5 词边界安全、上下文感知、结构化 Span 与严格幂等） ----------------
+
+export const REDACTION_POLICY_VERSION = "2.0";
+
+export interface RedactionSpan {
+  kind: string;
+  /** 替换发生于该轮文本中的 UTF-16 起始偏移（绝不记录明文 secret）。 */
+  startOffset: number;
+  /** 替换发生于该轮文本中的 UTF-16 结束偏移（左闭右开）。 */
+  endOffset: number;
+  replacement: string;
+}
 
 interface RedactionRule {
   kind: string;
   pattern: RegExp;
   /** 若设置，表示使用 (whole, prefix, value) 保留前缀仅脱敏值捕获组，避免误替键名。 */
   keepPrefixGroup?: boolean;
+  /** 可选上下文守卫：返回 false 时跳过误报（如纯源码路径或纯英文 kebab 标识符）。 */
+  shouldRedact?: (value: string, fullMatch: string) => boolean;
+}
+
+const CODE_FILE_PATH_VALUE_RE =
+  /^(?:\.?\.?\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|py|go|rs|java|yml|yaml|toml|css|scss|html|sh|txt)$/i;
+const ENV_REF_VALUE_RE = /^(?:process\.env\.[A-Za-z0-9_]+|import\.meta\.env\.[A-Za-z0-9_]+|env\.[A-Za-z0-9_]+)$/;
+
+function isPlausibleLegacyOpenAiKey(token: string): boolean {
+  // 真实 legacy sk-<body...> 必含数字或 T3BlbkFJ 或大小写混合的高熵特征，绝非纯小写英文词
+  const body = token.slice(3);
+  if (body.includes("T3BlbkFJ")) {
+    return true;
+  }
+  const hasDigit = /\d/.test(body);
+  const hasUpper = /[A-Z]/.test(body);
+  const hasLower = /[a-z]/.test(body);
+  return hasDigit || (hasUpper && hasLower);
 }
 
 const REDACTION_RULES: readonly RedactionRule[] = [
-  { kind: "anthropic-key", pattern: /sk-ant-[A-Za-z0-9._-]{12,}/g },
-  { kind: "openai-key", pattern: /sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g },
-  { kind: "github-token", pattern: /gh[pousr]_[A-Za-z0-9]{20,}/g },
-  { kind: "aws-access-key-id", pattern: /\bAKIA[0-9A-Z]{16}\b/g },
-  { kind: "google-api-key", pattern: /\bAIza[0-9A-Za-z._-]{30,}\b/g },
-  { kind: "slack-token", pattern: /xox[baprs]-[A-Za-z0-9-]{10,}/g },
-  { kind: "jwt", pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
-  { kind: "bearer-token", pattern: /\bbearer\s+[A-Za-z0-9._\-~+/]{16,}=*/gi },
+  {
+    kind: "anthropic-key",
+    pattern: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "openai-key",
+    pattern: /(?<![A-Za-z0-9_-])sk-(?:proj|svcacct|admin|live|test)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "openai-key",
+    pattern: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    shouldRedact: (value) => isPlausibleLegacyOpenAiKey(value),
+  },
+  {
+    kind: "github-token",
+    pattern: /(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "aws-access-key-id",
+    pattern: /(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "google-api-key",
+    pattern: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{30,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "slack-token",
+    pattern: /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "jwt",
+    pattern: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: "bearer-token",
+    pattern: /(?<![A-Za-z0-9_-])bearer\s+[A-Za-z0-9._\-~+/]{16,}=*(?![A-Za-z0-9_-])/gi,
+  },
   {
     kind: "authorization-header",
     pattern:
@@ -62,42 +120,97 @@ const REDACTION_RULES: readonly RedactionRule[] = [
   },
   {
     kind: "labeled-secret-assignment",
-    // 同时匹配 `password: xxx`、`password=xxx` 与 JSON `"password": "xxx"`
+    // 同时匹配 `password: xxx`、`password=xxx` 与 JSON `"password": "xxx"`；跳过源码路径与环境变量引用
     pattern:
       /((?:["']?)\b(?:api[_-]?key|access[_-]?token|secret|password|passwd|auth[_-]?token)\b(?:["']?)\s*[:=]\s*["']?)([A-Za-z0-9._\-/+]{12,})/gi,
     keepPrefixGroup: true,
+    shouldRedact: (value) =>
+      !value.startsWith("[REDACTED:") &&
+      !CODE_FILE_PATH_VALUE_RE.test(value) &&
+      !ENV_REF_VALUE_RE.test(value),
   },
 ];
 
 export interface RedactionResult {
   text: string;
   hits: string[];
+  spans: RedactionSpan[];
+  policyVersion: typeof REDACTION_POLICY_VERSION;
 }
 
 export function redactSecrets(text: string): RedactionResult {
   if (!text) {
-    return { text, hits: [] };
+    return { text, hits: [], spans: [], policyVersion: REDACTION_POLICY_VERSION };
   }
   const hits: string[] = [];
+  const spans: RedactionSpan[] = [];
   let redacted = text;
+
   for (const rule of REDACTION_RULES) {
     if (rule.keepPrefixGroup) {
-      redacted = redacted.replace(rule.pattern, (_whole: string, prefix: string, value: string) => {
-        // 避免对已脱敏占位符重复命中
-        if (value.startsWith("[REDACTED:")) {
-          return `${prefix}${value}`;
-        }
-        hits.push(rule.kind);
-        return `${prefix}[REDACTED:${rule.kind}]`;
-      });
+      redacted = redacted.replace(
+        rule.pattern,
+        (whole: string, prefix: string, value: string, offset: number) => {
+          if (value.startsWith("[REDACTED:")) {
+            return whole;
+          }
+          if (rule.shouldRedact && !rule.shouldRedact(value, whole)) {
+            return whole;
+          }
+          const replacement = `[REDACTED:${rule.kind}]`;
+          hits.push(rule.kind);
+          spans.push({
+            kind: rule.kind,
+            startOffset: offset + prefix.length,
+            endOffset: offset + prefix.length + value.length,
+            replacement,
+          });
+          return `${prefix}${replacement}`;
+        },
+      );
     } else {
-      redacted = redacted.replace(rule.pattern, () => {
+      redacted = redacted.replace(rule.pattern, (whole: string, offset: number) => {
+        if (whole.startsWith("[REDACTED:")) {
+          return whole;
+        }
+        if (rule.shouldRedact && !rule.shouldRedact(whole, whole)) {
+          return whole;
+        }
+        const replacement = `[REDACTED:${rule.kind}]`;
         hits.push(rule.kind);
-        return `[REDACTED:${rule.kind}]`;
+        spans.push({
+          kind: rule.kind,
+          startOffset: offset,
+          endOffset: offset + whole.length,
+          replacement,
+        });
+        return replacement;
       });
     }
   }
-  return { text: redacted, hits };
+
+  return { text: redacted, hits, spans, policyVersion: REDACTION_POLICY_VERSION };
+}
+
+/**
+ * 仅对显式声明的已知工作区根前缀做确定性映射（`<WORKSPACE>`），
+ * 完整保留仓库相对路径的大小写、Unicode、连字符与符号。
+ */
+export function normalizeWorkspacePathPrefix(
+  text: string,
+  workspaceRoot: string | null | undefined,
+  placeholder = "<WORKSPACE>",
+): string {
+  if (!text || !workspaceRoot) {
+    return text;
+  }
+  const normalizedRoot = workspaceRoot.replace(/[\\/]+$/, "");
+  if (!normalizedRoot) {
+    return text;
+  }
+  const escaped = normalizedRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`${escaped}(?=[/\\\\]|$|[^A-Za-z0-9._-])`, "g");
+  return text.replace(re, placeholder);
 }
 
 // ---------------- 程序化自提示溯源块协议 v1 与历史兜底 ----------------

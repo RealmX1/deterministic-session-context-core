@@ -344,7 +344,7 @@ export function materializeProgressiveContextBundle(
     substantiveFoldedCount: group.counts.substantiveFoldedCount,
     skeletonCount: group.level1SkeletonItems.length,
     rawBytes: group.rawBytes,
-    summaryLine: group.summaryLine,
+    summaryLine: redactSecrets(group.summaryLine).text,
   }));
 
   const buildManifestObject = (
@@ -363,15 +363,21 @@ export function materializeProgressiveContextBundle(
     bundleRootDigest,
     verifiedLevel2BodyCount,
     sessionId: trace.metadata.sessionId,
-    cwd: trace.metadata.cwd,
-    gitBranch: trace.metadata.gitBranch,
+    cwd: trace.metadata.cwd ? redactSecrets(trace.metadata.cwd).text : null,
+    gitBranch: trace.metadata.gitBranch ? redactSecrets(trace.metadata.gitBranch).text : null,
     modelId: trace.metadata.modelId,
-    sourceFile: trace.metadata.sourceFile,
+    sourceFile: redactSecrets(trace.metadata.sourceFile).text,
     asOfTimestampIso: trace.metadata.endedAtIso,
     completeness: trace.strictIntent.completeness,
-    knownStructuralGaps: trace.metadata.knownStructuralGaps,
-    diagnostics: trace.metadata.diagnostics,
-    unresolvedSourceConflicts: trace.metadata.unresolvedSourceConflicts,
+    knownStructuralGaps: trace.metadata.knownStructuralGaps.map((g) => redactSecrets(g).text),
+    diagnostics: trace.metadata.diagnostics.map((d) => ({
+      ...d,
+      message: redactSecrets(d.message).text,
+    })),
+    unresolvedSourceConflicts: trace.metadata.unresolvedSourceConflicts.map((c) => ({
+      ...c,
+      summary: redactSecrets(c.summary).text,
+    })),
     options: trace.options,
     files: {
       condensedContextPath: condensedRel,
@@ -396,7 +402,7 @@ export function materializeProgressiveContextBundle(
         groupId: entry.item.groupId,
         filePath: isOmitted ? null : `items/${entry.item.itemId}.txt`,
         kind: entry.item.kind,
-        title: entry.item.title,
+        title: redactSecrets(entry.item.title).text,
         startLine: entry.item.startLine,
         endLine: entry.item.endLine,
         startByteOffset: entry.item.startByteOffset,

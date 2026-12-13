@@ -1342,6 +1342,9 @@ export function buildSessionExtractionTrace(
 
     if (draft.kind === "plan_lifecycle_event") {
       const planText = draft.planText ? maybeRedact(draft.planText, options.redactSecrets, hits) : null;
+      const planFilePath = draft.planFilePath
+        ? maybeRedact(draft.planFilePath, options.redactSecrets, hits)
+        : null;
       const approvalEvidence = draft.approvalEvidence
         ? maybeRedact(draft.approvalEvidence, options.redactSecrets, hits)
         : null;
@@ -1355,7 +1358,7 @@ export function buildSessionExtractionTrace(
           "plan_lifecycle_event",
           draft.stage,
           planText,
-          draft.planFilePath,
+          planFilePath,
           approvalEvidence,
           followupInstructionText,
           draft.sourceSpan.startLine,
@@ -1376,7 +1379,7 @@ export function buildSessionExtractionTrace(
         stage: draft.stage,
         toolCallId: draft.toolCallId,
         planText,
-        planFilePath: draft.planFilePath,
+        planFilePath,
         approvalEvidence,
         followupInstructionText,
       };
@@ -1479,6 +1482,7 @@ export function buildSessionExtractionTrace(
       const inputText = maybeRedact(draft.inputText, options.redactSecrets, hits);
       const outputText = maybeRedact(draft.outputText, options.redactSecrets, hits);
       const targetSummary = maybeRedact(draft.targetSummary, options.redactSecrets, hits);
+      const touchedFiles = draft.touchedFiles.map((f) => maybeRedact(f, options.redactSecrets, hits));
       const childExecutions: ExecutionRecord[] | undefined = draft.childExecutions
         ? draft.childExecutions.map((rec) => ({
             ...rec,
@@ -1513,7 +1517,7 @@ export function buildSessionExtractionTrace(
         toolName: draft.toolName,
         toolKind: draft.toolKind,
         targetSummary,
-        touchedFiles: [...draft.touchedFiles],
+        touchedFiles,
         inputText,
         outputText,
         hasError: draft.hasError,
@@ -2174,7 +2178,15 @@ export function buildSessionExtractionTrace(
     level2ItemsById,
   };
 
-  const effectiveSourceFile = options.canonicalSourceUri ?? parsed.sourceFile;
+  const effectiveSourceFile = maybeRedact(
+    options.canonicalSourceUri ?? parsed.sourceFile,
+    options.redactSecrets,
+    [],
+  );
+  const redactedCwd = parsed.cwd ? maybeRedact(parsed.cwd, options.redactSecrets, []) : null;
+  const redactedGitBranch = parsed.gitBranch
+    ? maybeRedact(parsed.gitBranch, options.redactSecrets, [])
+    : null;
 
   const renderedMarkdown = renderCondensedMarkdown(
     parsed.harness,
@@ -2264,7 +2276,16 @@ export function buildSessionExtractionTrace(
           `原始转录包含 ${parseErrorLineCount} 行 JSON 解析失败记录（常见于截断或损坏行），提取结果按 partial_with_known_structural_gaps 标定`,
         ]
       : []),
-  ];
+  ].map((g) => maybeRedact(g, options.redactSecrets, []));
+
+  const redactedDiagnostics = (parsed.diagnostics ?? []).map((d) => ({
+    ...d,
+    message: maybeRedact(d.message, options.redactSecrets, []),
+  }));
+  const redactedConflicts = (parsed.unresolvedSourceConflicts ?? []).map((c) => ({
+    ...c,
+    summary: maybeRedact(c.summary, options.redactSecrets, []),
+  }));
 
   const strictIntent = projectStrictIntentEvidence(canonicalItems, {
     harness: parsed.harness,
@@ -2311,15 +2332,15 @@ export function buildSessionExtractionTrace(
       parserVersion: DSCC_PARSER_VERSION,
       sourceDigest: resolvedSourceDigest,
       sessionId: parsed.sessionId,
-      cwd: parsed.cwd,
-      gitBranch: parsed.gitBranch,
+      cwd: redactedCwd,
+      gitBranch: redactedGitBranch,
       modelId: parsed.modelId,
       sourceFile: effectiveSourceFile,
       startedAtIso: timestamps[0] ?? null,
       endedAtIso: timestamps[timestamps.length - 1] ?? null,
       knownStructuralGaps: effectiveKnownStructuralGaps,
-      diagnostics: [...(parsed.diagnostics ?? [])],
-      unresolvedSourceConflicts: [...(parsed.unresolvedSourceConflicts ?? [])],
+      diagnostics: redactedDiagnostics,
+      unresolvedSourceConflicts: redactedConflicts,
     },
     options,
     rawLines,
