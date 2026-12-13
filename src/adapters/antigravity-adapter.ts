@@ -423,7 +423,9 @@ export function parseAntigravityStreamJsonTranscript(
   const diagnostics: AdapterDiagnostic[] = [];
   const conflicts: SourceConflictRecord[] = [];
 
-  let sessionId: string | null = options?.explicitSessionId ?? extractAntigravitySessionIdFromPath(sourceFile);
+  // stream-json 附件常存放在宿主会话 brain/<host-uuid>/scratch/... 下，
+  // 因此仅对显式传入的 explicitSessionId 与正文 conversation_id 做冲突比对，不把外层目录 UUID 误认作本流会话 ID。
+  let sessionId: string | null = options?.explicitSessionId ?? null;
   let conversationId: string | null = null;
   let cwd: string | null = null;
   let modelId: string | null = null;

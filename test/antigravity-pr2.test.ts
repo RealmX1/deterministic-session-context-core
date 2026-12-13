@@ -233,10 +233,15 @@ test("PR-2.B：antigravity.stream-json.v1 step_update 状态机去重、乱序�
   ]);
 
   assert.equal(detectDialectFromJsonl(stdoutJsonl), "antigravity.stream-json.v1");
-  const parsed = parseTranscriptWithAdapter(stdoutJsonl, "auto", "/tmp/agy.stdout");
+  const parsed = parseTranscriptWithAdapter(
+    stdoutJsonl,
+    "auto",
+    "/Users/alice/.gemini/antigravity-cli/brain/433142c6-2ea8-4ce3-bbe2-a8d32e8c0e59/scratch/rvf-round-1/seats/agy/invocation-1.stdout",
+  );
   assert.equal(parsed.harness, "antigravity");
   assert.equal(parsed.dialect, "antigravity.stream-json.v1");
   assert.equal(parsed.sessionId, convId);
+  assert.equal(parsed.unresolvedSourceConflicts?.length ?? 0, 0);
   assert.equal(parsed.cwd, "/repo/dscc");
 
   const toolSteps = parsed.draftItems.filter((i) => i.kind === "tool_step");
