@@ -34,6 +34,7 @@ import {
   type AssistantClassificationMetrics,
   type AssistantTier,
   type CanonicalAssistantMessageItem,
+  type CanonicalOpaqueReasoningSpanItem,
   type CanonicalPlanLifecycleItem,
   type CanonicalReasoningBlockItem,
   type CanonicalStructuredDecisionItem,
@@ -43,6 +44,7 @@ import {
   type CanonicalToolStepItem,
   type CanonicalUserPromptItem,
   type CondensedContextProjection,
+  type Digest,
   type DocumentReaderProjection,
   type ExecutionRecord,
   type ExecutionStatsSummary,
@@ -53,6 +55,7 @@ import {
   type LegacyKanbanMissedItem,
   type Level0Entry,
   type Level2HeavyItem,
+  type OpaqueReasoningSpan,
   type ProjectionOptions,
   type RawJsonlLineRecord,
   type RawRecordDisposition,
@@ -993,9 +996,10 @@ function buildLegacyKanbanComparison(
 }
 
 const DISPOSITION_PRIORITY: Readonly<Record<RawRecordDisposition, number>> = {
-  kept_level0: 5,
-  folded_level1_narrative: 4,
-  folded_level1_skeleton_level2_body: 3,
+  kept_level0: 6,
+  folded_level1_narrative: 5,
+  folded_level1_skeleton_level2_body: 4,
+  folded_opaque_reasoning: 3,
   removed_duplicate_envelope: 2,
   removed_noise_or_meta: 1,
 };
@@ -1084,15 +1088,121 @@ export function buildSessionExtractionTrace(
     }
   }
 
-  // 第二步：构建脱敏后的规范化 CanonicalTimelineItem[]
+  // 第二步：构建脱敏后的规范化 CanonicalTimelineItem[]（同轮次同角色连续 opaque_reasoning 按边界安全合并）
   const canonicalItems: CanonicalTimelineItem[] = [];
   const draftRawLineNumbersByCanonicalId = new Map<string, number[]>();
   let totalRedactionHits = 0;
+  let canonicalSeq = 0;
+
+  interface PendingOpaqueAccumulator {
+    turnNumber: number;
+    timestampIso: string | null;
+    sourceRefs: string[];
+    ciphertextDigests: Digest[];
+    rawLineNumbers: number[];
+    startLine: number;
+    endLine: number;
+    startByteOffset: number;
+    endByteOffset: number;
+    sourceLocator: string;
+  }
+
+  let pendingOpaque: PendingOpaqueAccumulator | null = null;
+
+  const flushPendingOpaque = (): void => {
+    if (!pendingOpaque) {
+      return;
+    }
+    canonicalSeq += 1;
+    const id = `ci-${String(canonicalSeq).padStart(4, "0")}`;
+    const uniqueLines = [...new Set(pendingOpaque.rawLineNumbers)].sort((a, b) => a - b);
+    draftRawLineNumbersByCanonicalId.set(id, uniqueLines);
+    let rawBytes = 0;
+    for (const ln of uniqueLines) {
+      rawBytes += rawLineByNo.get(ln)?.byteLength ?? 0;
+    }
+    const span: OpaqueReasoningSpan = {
+      kind: "opaque_reasoning_span",
+      count: pendingOpaque.sourceRefs.length,
+      sourceRefs: [...pendingOpaque.sourceRefs],
+      ciphertextDigests: [...pendingOpaque.ciphertextDigests],
+      readable: false,
+      startLine: pendingOpaque.startLine,
+      endLine: pendingOpaque.endLine,
+      rawLineNumbers: uniqueLines,
+    };
+    const item: CanonicalOpaqueReasoningSpanItem = {
+      id,
+      contentDigest: sha256CanonicalJsonDigest([
+        "canonical/v2",
+        "opaque_reasoning_span",
+        span.count,
+        span.sourceRefs,
+        span.ciphertextDigests,
+        span.startLine,
+        span.endLine,
+      ]),
+      kind: "opaque_reasoning_span",
+      turnNumber: pendingOpaque.turnNumber,
+      timestampIso: pendingOpaque.timestampIso,
+      authorship: "agent_authored",
+      sourceSpan: {
+        startLine: pendingOpaque.startLine,
+        endLine: pendingOpaque.endLine,
+        startByteOffset: pendingOpaque.startByteOffset,
+        endByteOffset: pendingOpaque.endByteOffset,
+        sourceLocator: pendingOpaque.sourceLocator,
+      },
+      rawBytes,
+      redactionHits: [],
+      span,
+    };
+    canonicalItems.push(item);
+    pendingOpaque = null;
+  };
 
   for (let i = 0; i < parsed.draftItems.length; i += 1) {
     const draft = parsed.draftItems[i]!;
     const turnNumber = turnNumbers[i]!;
-    const id = `ci-${String(i + 1).padStart(4, "0")}`;
+
+    if (draft.kind === "opaque_reasoning") {
+      if (pendingOpaque && pendingOpaque.turnNumber === turnNumber) {
+        pendingOpaque.sourceRefs.push(draft.sourceRef);
+        pendingOpaque.ciphertextDigests.push(draft.ciphertextDigest);
+        pendingOpaque.rawLineNumbers.push(...draft.rawLineNumbers);
+        pendingOpaque.startLine = Math.min(pendingOpaque.startLine, draft.sourceSpan.startLine);
+        pendingOpaque.endLine = Math.max(pendingOpaque.endLine, draft.sourceSpan.endLine);
+        pendingOpaque.startByteOffset = Math.min(
+          pendingOpaque.startByteOffset,
+          draft.sourceSpan.startByteOffset,
+        );
+        pendingOpaque.endByteOffset = Math.max(
+          pendingOpaque.endByteOffset,
+          draft.sourceSpan.endByteOffset,
+        );
+      } else {
+        flushPendingOpaque();
+        pendingOpaque = {
+          turnNumber,
+          timestampIso: draft.timestampIso,
+          sourceRefs: [draft.sourceRef],
+          ciphertextDigests: [draft.ciphertextDigest],
+          rawLineNumbers: [...draft.rawLineNumbers],
+          startLine: draft.sourceSpan.startLine,
+          endLine: draft.sourceSpan.endLine,
+          startByteOffset: draft.sourceSpan.startByteOffset,
+          endByteOffset: draft.sourceSpan.endByteOffset,
+          sourceLocator: draft.sourceSpan.sourceLocator,
+        };
+      }
+      continue;
+    }
+
+    // 遇任何非 opaque 项（用户决策、工具、计划、消息、可读推理等）立即断开，绝不跨边界折叠
+    flushPendingOpaque();
+
+    canonicalSeq += 1;
+    const id = `ci-${String(canonicalSeq).padStart(4, "0")}`;
     const hits: string[] = [];
     draftRawLineNumbersByCanonicalId.set(id, draft.rawLineNumbers);
 
@@ -1479,6 +1589,7 @@ export function buildSessionExtractionTrace(
     canonicalItems.push(item);
     totalRedactionHits += hits.length;
   }
+  flushPendingOpaque();
 
   // 第三步：组装 Level 0 / Level 1（含完整过渡句与折叠分析段落）/ Level 2（重负载原文）
   // documentReader 保留程序化注入与纯确认词供人审阅；condensed 按开关过滤，二者共享同构 activityGroup ID。
@@ -1486,6 +1597,7 @@ export function buildSessionExtractionTrace(
   const readerLevel0Entries: Level0Entry[] = [];
   const activityGroups: ActivityGroup[] = [];
   const level2Items: Level2HeavyItem[] = [];
+  const opaqueReasoningSpans: OpaqueReasoningSpan[] = [];
   let groupSeq = 0;
   let level2Seq = 0;
 
@@ -1497,6 +1609,7 @@ export function buildSessionExtractionTrace(
     timestampIso: string | null;
     level1NarrativeEntries: ActivityGroupNarrativeEntry[];
     level1SkeletonItems: ActivityGroupSkeletonItem[];
+    opaqueReasoningSpans: OpaqueReasoningSpan[];
     touchedFilesSet: Set<string>;
     rawBytes: number;
     sourceItemIds: string[];
@@ -1508,6 +1621,7 @@ export function buildSessionExtractionTrace(
   }
 
   let openGroup: OpenGroup | null = null;
+  const getOpenGroup = (): OpenGroup | null => openGroup;
 
   const ensureOpenGroup = (item: CanonicalTimelineItem): OpenGroup => {
     if (openGroup && openGroup.turnNumber === item.turnNumber) {
@@ -1527,6 +1641,7 @@ export function buildSessionExtractionTrace(
       timestampIso: item.timestampIso,
       level1NarrativeEntries: [],
       level1SkeletonItems: [],
+      opaqueReasoningSpans: [],
       touchedFilesSet: new Set<string>(),
       rawBytes: 0,
       sourceItemIds: [],
@@ -1551,6 +1666,7 @@ export function buildSessionExtractionTrace(
       timestampIso: openGroup.timestampIso,
       level1NarrativeEntries: openGroup.level1NarrativeEntries,
       level1SkeletonItems: openGroup.level1SkeletonItems,
+      opaqueReasoningSpans: openGroup.opaqueReasoningSpans,
       counts: {
         totalSteps:
           openGroup.level1NarrativeEntries.length + openGroup.level1SkeletonItems.length,
@@ -1595,6 +1711,29 @@ export function buildSessionExtractionTrace(
   };
 
   for (const item of canonicalItems) {
+    if (item.kind === "opaque_reasoning_span") {
+      // PR-4：加密推理占位符严禁产出 L2、不计入可读推理/工具步骤、不标 OK，仅保留可追溯元数据
+      opaqueReasoningSpans.push(item.span);
+      const currentOpen = getOpenGroup();
+      const attachedGroupId =
+        currentOpen && currentOpen.turnNumber === item.turnNumber ? currentOpen.groupId : null;
+      if (currentOpen && currentOpen.turnNumber === item.turnNumber) {
+        currentOpen.opaqueReasoningSpans.push(item.span);
+        currentOpen.endLine = Math.max(currentOpen.endLine, item.sourceSpan.endLine);
+        currentOpen.rawBytes += item.rawBytes;
+        currentOpen.sourceItemIds.push(item.id);
+      }
+      markLines(
+        item.id,
+        "folded_opaque_reasoning",
+        "folded_opaque_reasoning_span",
+        `不可读加密推理占位符（合并 ${item.span.count} 条，不计入有效 L2）`,
+        attachedGroupId,
+        null,
+      );
+      continue;
+    }
+
     if (item.kind === "system_event") {
       markLines(
         item.id,
@@ -1930,8 +2069,10 @@ export function buildSessionExtractionTrace(
   }
   flushOpenGroup();
 
-  // 统计有效语义条目数（排除纯系统元数据与非语义记录）
-  const semanticItems = canonicalItems.filter((item) => item.kind !== "system_event");
+  // 统计有效语义条目数（排除纯系统元数据与不可读加密推理占位符）
+  const semanticItems = canonicalItems.filter(
+    (item) => item.kind !== "system_event" && item.kind !== "opaque_reasoning_span",
+  );
   const semanticRecordCount = semanticItems.length;
 
   // PR-1 兼容性边界：合法的纯对话/短决策会话（semanticRecordCount > 0）天然无 tool/reasoning 时，
@@ -2065,8 +2206,14 @@ export function buildSessionExtractionTrace(
   const usableL2ItemCount = level2Items.filter((it) => it.evidenceBearing).length;
   const eligibleRawLineCount = rawLines.filter((l) => !l.parseError).length;
   const mappedSemanticLineCount = rawLines.filter(
-    (l) => !l.parseError && l.canonicalItemIds.length > 0 && l.disposition !== "removed_noise_or_meta" && l.disposition !== "removed_duplicate_envelope",
+    (l) =>
+      !l.parseError &&
+      l.canonicalItemIds.length > 0 &&
+      l.disposition !== "removed_noise_or_meta" &&
+      l.disposition !== "removed_duplicate_envelope" &&
+      l.disposition !== "folded_opaque_reasoning",
   ).length;
+  const opaqueReasoningRecordCount = opaqueReasoningSpans.reduce((acc, sp) => acc + sp.count, 0);
   const semanticCoverageRatio = computeNullableRatio(
     mappedSemanticLineCount,
     eligibleRawLineCount,
@@ -2097,6 +2244,8 @@ export function buildSessionExtractionTrace(
       usableL2ItemCount,
       semanticCoverage: semanticCoverageRatio,
       usableL2Ratio,
+      opaqueReasoningSpanCount: opaqueReasoningSpans.length,
+      opaqueReasoningRecordCount,
       removedRecordCount,
       condensedMarkdownBytes,
       compressionRatio:
@@ -2175,6 +2324,7 @@ export function buildSessionExtractionTrace(
     options,
     rawLines,
     canonicalItems,
+    opaqueReasoningSpans,
     executionRecords,
     executionStats,
     documentReader,
@@ -2258,6 +2408,16 @@ export function renderActivityGroupLevel1Markdown(
         : `\`Read("items/${sk.itemId}.txt")\``;
       lines.push(
         `| \`${sk.itemId}\` | ${kindLabel} | ${target} | ${status} | ${formatByteSize(sk.byteLength)} | ${drilldownCell} |`,
+      );
+    }
+  }
+  if (group.opaqueReasoningSpans.length > 0) {
+    lines.push("");
+    lines.push("## 不可读加密推理元数据（Opaque Reasoning · 不计入有效 L2）");
+    lines.push("");
+    for (const sp of group.opaqueReasoningSpans) {
+      lines.push(
+        `- 不可读加密推理区间（\`readable=false\`）：合并 ${sp.count} 条（L${sp.startLine}–L${sp.endLine}；来源 ${sp.sourceRefs.join(", ")}）`,
       );
     }
   }

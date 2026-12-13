@@ -388,3 +388,19 @@ export function assertExecutionVerificationConsistent(
   }
   return evalRes;
 }
+
+/** PR-4 / F07 受保护事件完整性守卫：严禁任何折叠逻辑跨决策/计划边界吞并或丢失受保护事件。 */
+export function assertProtectedEventsPreserved(
+  expectedProtectedIds: readonly string[],
+  observedProtectedIds: readonly string[],
+): void {
+  const observed = new Set(observedProtectedIds);
+  const missing = expectedProtectedIds.filter((id) => !observed.has(id));
+  if (missing.length > 0) {
+    throw new DsccError(
+      "E_PROTECTED_EVENT_LOST",
+      `受保护事件在折叠或投影过程中丢失（${missing.join(", ")}）`,
+      { details: { missingProtectedIds: missing } },
+    );
+  }
+}

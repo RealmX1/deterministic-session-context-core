@@ -2,6 +2,7 @@
  * Claude Code transcript (.jsonl) 纯函数适配器（零 node:* 依赖）。
  */
 
+import { sha256Digest } from "../core/crypto-and-canonical-json.ts";
 import {
   isRealUserPrompt,
   legacyProgrammaticInjectionMarkerIn,
@@ -650,7 +651,27 @@ export function parseClaudeTranscript(
               sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${uuid}#thinking`),
               rawLineNumbers: [line.lineNumber],
             });
+          } else if (typeof block.signature === "string" || typeof block.data === "string") {
+            draftItems.push({
+              kind: "opaque_reasoning",
+              timestampIso: ts,
+              ciphertextDigest: sha256Digest(
+                asString(block.data) ?? asString(block.signature) ?? line.rawLine,
+              ),
+              sourceRef: `claude:L${line.lineNumber}`,
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${uuid}#opaque-thinking`),
+              rawLineNumbers: [line.lineNumber],
+            });
           }
+        } else if (bType === "redacted_thinking") {
+          draftItems.push({
+            kind: "opaque_reasoning",
+            timestampIso: ts,
+            ciphertextDigest: sha256Digest(asString(block.data) ?? line.rawLine),
+            sourceRef: `claude:L${line.lineNumber}`,
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `${uuid}#redacted-thinking`),
+            rawLineNumbers: [line.lineNumber],
+          });
         } else if (bType === "text" && typeof block.text === "string" && block.text.trim()) {
           textParts.push(block.text.trim());
         } else if (bType === "tool_use") {

@@ -615,6 +615,16 @@ export function parseCodexExecJsonTranscript(
             sourceSpan: spanFromLines(lineIndex, spanLines, locator),
             rawLineNumbers: spanLines,
           });
+        } else {
+          const cipherRaw = asString(item.encrypted_content) ?? line.rawLine;
+          draftItems.push({
+            kind: "opaque_reasoning",
+            timestampIso: ts ?? started?.timestampIso ?? null,
+            ciphertextDigest: sha256Digest(cipherRaw),
+            sourceRef: `stdout:L${line.lineNumber}`,
+            sourceSpan: spanFromLines(lineIndex, spanLines, locator),
+            rawLineNumbers: spanLines,
+          });
         }
         continue;
       }
@@ -1273,15 +1283,29 @@ export function parseCodexTranscript(
               .map((s) => (isRecord(s) && typeof s.text === "string" ? s.text : ""))
               .filter(Boolean)
           : [];
-        const text = summaries.join("\n\n").trim() || "[encrypted reasoning block]";
-        draftItems.push({
-          kind: "reasoning_block",
-          timestampIso: ts,
-          summary: summarizeReasoningText(text),
-          text,
-          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], asString(payload.id) ?? locator),
-          rawLineNumbers: [line.lineNumber],
-        });
+        const readableText = summaries.join("\n\n").trim();
+        if (readableText) {
+          draftItems.push({
+            kind: "reasoning_block",
+            timestampIso: ts,
+            summary: summarizeReasoningText(readableText),
+            text: readableText,
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], asString(payload.id) ?? locator),
+            rawLineNumbers: [line.lineNumber],
+          });
+        } else {
+          // PR-4：无可读 summary 的加密推理块不再伪造 "[encrypted reasoning block]" L2，
+          // 改为产出不可读 opaque_reasoning 供边界安全合并为 OpaqueReasoningSpan。
+          const cipherRaw = asString(payload.encrypted_content) ?? line.rawLine;
+          draftItems.push({
+            kind: "opaque_reasoning",
+            timestampIso: ts,
+            ciphertextDigest: sha256Digest(cipherRaw),
+            sourceRef: `rollout:L${line.lineNumber}`,
+            sourceSpan: spanFromLines(lineIndex, [line.lineNumber], asString(payload.id) ?? locator),
+            rawLineNumbers: [line.lineNumber],
+          });
+        }
         continue;
       }
 

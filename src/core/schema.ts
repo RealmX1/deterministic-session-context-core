@@ -174,6 +174,7 @@ export type RawRecordDisposition =
   | "kept_level0"
   | "folded_level1_narrative"
   | "folded_level1_skeleton_level2_body"
+  | "folded_opaque_reasoning"
   | "removed_noise_or_meta"
   | "removed_duplicate_envelope";
 
@@ -333,6 +334,23 @@ export interface CanonicalReasoningBlockItem extends CanonicalItemBase {
   text: string;
 }
 
+/** PR-4 连续不可读加密推理占位符合并区间（绝不产出 L2，不标 OK，不跨决策/工具边界折叠）。 */
+export interface OpaqueReasoningSpan {
+  kind: "opaque_reasoning_span";
+  count: number;
+  sourceRefs: readonly string[];
+  ciphertextDigests: readonly Digest[];
+  readable: false;
+  startLine: number;
+  endLine: number;
+  rawLineNumbers: readonly number[];
+}
+
+export interface CanonicalOpaqueReasoningSpanItem extends CanonicalItemBase {
+  kind: "opaque_reasoning_span";
+  span: OpaqueReasoningSpan;
+}
+
 export interface CanonicalSystemEventItem extends CanonicalItemBase {
   kind: "system_event";
   systemKind: string;
@@ -350,6 +368,7 @@ export type CanonicalTimelineItem =
   | CanonicalAssistantMessageItem
   | CanonicalToolStepItem
   | CanonicalReasoningBlockItem
+  | CanonicalOpaqueReasoningSpanItem
   | CanonicalSystemEventItem;
 
 /** Level 1 中直接内联展示的文本项（完整过渡句或被折叠的实质性分析段落）。 */
@@ -421,6 +440,7 @@ export interface ActivityGroup {
   timestampIso: string | null;
   level1NarrativeEntries: ActivityGroupNarrativeEntry[];
   level1SkeletonItems: ActivityGroupSkeletonItem[];
+  opaqueReasoningSpans: OpaqueReasoningSpan[];
   counts: ActivityGroupCounts;
   touchedFiles: string[];
   rawBytes: number;
@@ -498,6 +518,10 @@ export interface CondensedContextStats {
   semanticCoverage: number | null;
   /** 有效 L2 占比；L2 总数为 0 时为 null，禁止默认为 1。 */
   usableL2Ratio: number | null;
+  /** 合并后的不可读加密推理区间数量（不计入 L2）。 */
+  opaqueReasoningSpanCount: number;
+  /** 被合并的原始不可读加密推理记录总数（不计入有效语义/L2）。 */
+  opaqueReasoningRecordCount: number;
   removedRecordCount: number;
   condensedMarkdownBytes: number;
   compressionRatio: number;
@@ -600,6 +624,7 @@ export interface SessionExtractionTrace {
   options: ResolvedProjectionOptions;
   rawLines: RawJsonlLineRecord[];
   canonicalItems: CanonicalTimelineItem[];
+  opaqueReasoningSpans: OpaqueReasoningSpan[];
   executionRecords: ExecutionRecord[];
   executionStats: ExecutionStatsSummary;
   documentReader: DocumentReaderProjection;

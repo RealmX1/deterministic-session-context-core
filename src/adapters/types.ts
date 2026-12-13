@@ -115,6 +115,15 @@ export interface AdapterDraftReasoningBlock {
   rawLineNumbers: number[];
 }
 
+export interface AdapterDraftOpaqueReasoning {
+  kind: "opaque_reasoning";
+  timestampIso: string | null;
+  ciphertextDigest: Digest;
+  sourceRef: string;
+  sourceSpan: SourceSpan;
+  rawLineNumbers: number[];
+}
+
 export interface AdapterDraftSystemEvent {
   kind: "system_event";
   timestampIso: string | null;
@@ -135,6 +144,7 @@ export type AdapterDraftItem =
   | AdapterDraftAssistantMessage
   | AdapterDraftToolStep
   | AdapterDraftReasoningBlock
+  | AdapterDraftOpaqueReasoning
   | AdapterDraftSystemEvent;
 
 export interface AdapterLineHint {
