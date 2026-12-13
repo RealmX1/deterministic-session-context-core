@@ -44,6 +44,8 @@ import {
   type CanonicalUserPromptItem,
   type CondensedContextProjection,
   type DocumentReaderProjection,
+  type ExecutionRecord,
+  type ExecutionStatsSummary,
   type HarnessKind,
   type IntentChannel,
   type LegacyKanbanComparisonProjection,
@@ -1367,6 +1369,12 @@ export function buildSessionExtractionTrace(
       const inputText = maybeRedact(draft.inputText, options.redactSecrets, hits);
       const outputText = maybeRedact(draft.outputText, options.redactSecrets, hits);
       const targetSummary = maybeRedact(draft.targetSummary, options.redactSecrets, hits);
+      const childExecutions: ExecutionRecord[] | undefined = draft.childExecutions
+        ? draft.childExecutions.map((rec) => ({
+            ...rec,
+            commandText: maybeRedact(rec.commandText, options.redactSecrets, hits),
+          }))
+        : undefined;
       const item: CanonicalToolStepItem = {
         id,
         contentDigest: sha256CanonicalJsonDigest([
@@ -1378,6 +1386,9 @@ export function buildSessionExtractionTrace(
           inputText,
           outputText,
           draft.hasError,
+          draft.exitCode ?? null,
+          draft.executionStatus ?? null,
+          childExecutions?.map((c) => [c.executionId, c.exitCode, c.status]) ?? null,
           draft.sourceSpan.startLine,
           draft.sourceSpan.endLine,
         ]),
@@ -1397,6 +1408,14 @@ export function buildSessionExtractionTrace(
         outputText,
         hasError: draft.hasError,
         resultLineNumber: draft.resultLineNumber,
+        ...(draft.exitCode !== undefined ? { exitCode: draft.exitCode } : {}),
+        ...(draft.executionStatus !== undefined ? { executionStatus: draft.executionStatus } : {}),
+        ...(childExecutions
+          ? {
+              childExecutionIds: childExecutions.map((c) => c.executionId),
+              childExecutions,
+            }
+          : {}),
       };
       canonicalItems.push(item);
       totalRedactionHits += hits.length;
@@ -1755,12 +1774,31 @@ export function buildSessionExtractionTrace(
       const grp = ensureOpenGroup(item);
       level2Seq += 1;
       const itemId = `item-${String(level2Seq).padStart(3, "0")}`;
+      const executionSummaryLines: string[] = [];
+      if (item.exitCode !== undefined && item.exitCode !== null) {
+        executionSummaryLines.push(`- Exit Code: ${item.exitCode}`);
+      }
+      if (item.executionStatus) {
+        executionSummaryLines.push(`- Execution Status: ${item.executionStatus}`);
+      }
+      const childExecSection: string[] = [];
+      if (item.childExecutions && item.childExecutions.length > 0) {
+        childExecSection.push("", `## Child Executions (${item.childExecutions.length})`);
+        for (const child of item.childExecutions) {
+          const exitLabel = child.exitCode === null ? "null" : String(child.exitCode);
+          childExecSection.push(
+            `- ${child.executionId} | status=${child.status} | exit_code=${exitLabel} | cmd=${child.commandText.replace(/\s+/g, " ").slice(0, 180)}`,
+          );
+        }
+      }
       const combinedBody = [
         `# Tool Call: ${item.toolName}`,
         `- Tool Kind: ${item.toolKind}`,
         `- Target: ${item.targetSummary}`,
         `- Lines: L${item.sourceSpan.startLine}-L${item.sourceSpan.endLine}`,
         `- Status: ${item.hasError ? "ERROR" : "OK"}`,
+        ...executionSummaryLines,
+        ...childExecSection,
         "",
         "## Input",
         item.inputText || "(empty)",
@@ -2102,6 +2140,20 @@ export function buildSessionExtractionTrace(
       rawLines.map((l) => [l.lineNumber, l.byteLength, l.rawPreview]),
     ]);
 
+  const executionRecords: ExecutionRecord[] = (parsed.executionRecords ?? []).map((rec) => ({
+    ...rec,
+    commandText: maybeRedact(rec.commandText, options.redactSecrets, []),
+  }));
+  const executionStats: ExecutionStatsSummary = {
+    totalCount: executionRecords.length,
+    passedCount: executionRecords.filter((r) => r.status === "passed").length,
+    nonzeroExitCount: executionRecords.filter((r) => r.exitCode !== null && r.exitCode !== 0).length,
+    failedCount: executionRecords.filter((r) => r.status === "failed").length,
+    cancelledCount: executionRecords.filter((r) => r.status === "cancelled").length,
+    unknownCount: executionRecords.filter((r) => r.status === "unknown" || r.status === "running")
+      .length,
+  };
+
   return {
     schemaVersion: "1.0",
     metadata: {
@@ -2123,6 +2175,8 @@ export function buildSessionExtractionTrace(
     options,
     rawLines,
     canonicalItems,
+    executionRecords,
+    executionStats,
     documentReader,
     condensed,
     strictIntent,

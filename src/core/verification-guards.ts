@@ -4,7 +4,7 @@
  */
 
 import { DsccError } from "./errors.ts";
-import type { Digest } from "./schema.ts";
+import type { Digest, ExecutionRecord } from "./schema.ts";
 
 export interface PublishableStatsInput {
   level2ItemCount: number;
@@ -299,4 +299,92 @@ export function assertCurrentTreeReceipt(
       },
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// PR-3 执行退出码验证守卫（覆盖 F02 嵌套非零退出与预期非零退出策略）
+// ---------------------------------------------------------------------------
+
+export interface ExecutionVerificationEvaluation {
+  passed: boolean;
+  failedRequiredExecutionIds: string[];
+  unexpectedNonzeroExecutionIds: string[];
+  unknownRequiredExecutionIds: string[];
+  expectedNonzeroExecutionIds: string[];
+}
+
+export function isExecutionExitUnexpected(record: ExecutionRecord): boolean {
+  if (record.exitCode === null) {
+    return record.status !== "passed";
+  }
+  const allowed = record.expectedExitCodes.length > 0 ? record.expectedExitCodes : [0];
+  return !allowed.includes(record.exitCode);
+}
+
+/**
+ * 评估一组 ExecutionRecord 是否满足父级验证通过条件：
+ * - 任意 requiredForVerification=true 的子执行若出现未在 expectedExitCodes 中的非零退出、
+ *   failed/cancelled/running/unknown 或缺失退出码，父验证必败；
+ * - 对显式声明的预期非零退出码（如 grep 无匹配 expectedExitCodes:[0,1]）保留原始 exitCode 并记录于 expectedNonzeroExecutionIds。
+ */
+export function evaluateExecutionVerification(
+  records: readonly ExecutionRecord[],
+): ExecutionVerificationEvaluation {
+  const failedRequiredExecutionIds: string[] = [];
+  const unexpectedNonzeroExecutionIds: string[] = [];
+  const unknownRequiredExecutionIds: string[] = [];
+  const expectedNonzeroExecutionIds: string[] = [];
+
+  for (const rec of records) {
+    const allowed = rec.expectedExitCodes.length > 0 ? rec.expectedExitCodes : [0];
+    const isNonzero = rec.exitCode !== null && rec.exitCode !== 0;
+    const isAllowedExit = rec.exitCode !== null && allowed.includes(rec.exitCode);
+
+    if (isNonzero && isAllowedExit) {
+      expectedNonzeroExecutionIds.push(rec.executionId);
+      continue;
+    }
+
+    if (isNonzero && !isAllowedExit) {
+      unexpectedNonzeroExecutionIds.push(rec.executionId);
+    }
+
+    if (!rec.requiredForVerification) {
+      continue;
+    }
+
+    if (rec.status === "unknown" || rec.status === "running" || rec.exitCode === null) {
+      unknownRequiredExecutionIds.push(rec.executionId);
+      failedRequiredExecutionIds.push(rec.executionId);
+    } else if (rec.status === "failed" || rec.status === "cancelled" || !isAllowedExit) {
+      failedRequiredExecutionIds.push(rec.executionId);
+    }
+  }
+
+  return {
+    passed: failedRequiredExecutionIds.length === 0,
+    failedRequiredExecutionIds,
+    unexpectedNonzeroExecutionIds,
+    unknownRequiredExecutionIds,
+    expectedNonzeroExecutionIds,
+  };
+}
+
+/**
+ * 若外部父调用或摘要声称 passed=true，但实际子执行存在未预期非零退出或必需子命令失败，
+ * 立即抛出 E_INNER_EXIT_LOST。
+ */
+export function assertExecutionVerificationConsistent(
+  records: readonly ExecutionRecord[],
+  claimedPassed: boolean,
+): ExecutionVerificationEvaluation {
+  const evalRes = evaluateExecutionVerification(records);
+  if (claimedPassed && !evalRes.passed) {
+    throw new DsccError(
+      "E_INNER_EXIT_LOST",
+      `父验证声称通过，但存在 ${evalRes.failedRequiredExecutionIds.length} 项必需子执行失败或未预期非零退出（${evalRes.failedRequiredExecutionIds.join(", ")}）`,
+      { details: { ...evalRes } },
+    );
+  }
+  return evalRes;
 }

@@ -1,7 +1,7 @@
 export * from "./types.ts";
 export * from "./shared-utils.ts";
 export { parseClaudeTranscript, unwrapClaudeCodePastedContentWrappers } from "./claude-adapter.ts";
-export { parseCodexTranscript } from "./codex-adapter.ts";
+export { parseCodexExecJsonTranscript, parseCodexTranscript } from "./codex-adapter.ts";
 export {
   extractAntigravitySessionIdFromPath,
   parseAntigravityStreamJsonTranscript,

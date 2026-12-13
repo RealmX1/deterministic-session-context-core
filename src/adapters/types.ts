@@ -5,6 +5,8 @@
 import type {
   AdapterDiagnostic,
   Digest,
+  ExecutionRecord,
+  ExecutionStatus,
   HarnessKind,
   PlanLifecycleStage,
   RawJsonlLineRecord,
@@ -97,6 +99,9 @@ export interface AdapterDraftToolStep {
   outputText: string;
   hasError: boolean;
   resultLineNumber: number | null;
+  exitCode?: number | null;
+  executionStatus?: ExecutionStatus;
+  childExecutions?: ExecutionRecord[];
   sourceSpan: SourceSpan;
   rawLineNumbers: number[];
 }
@@ -153,6 +158,7 @@ export interface AdapterParseOutput {
   knownStructuralGaps: string[];
   diagnostics?: AdapterDiagnostic[];
   unresolvedSourceConflicts?: SourceConflictRecord[];
+  executionRecords?: ExecutionRecord[];
   rawLines: RawJsonlLineRecord[];
   draftItems: AdapterDraftItem[];
 }

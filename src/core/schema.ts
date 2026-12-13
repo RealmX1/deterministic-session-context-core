@@ -143,6 +143,33 @@ export type ToolKind =
   | "plan"
   | "other";
 
+export type ExecutionStatus = "running" | "passed" | "failed" | "cancelled" | "unknown";
+
+/** PR-3 一等命令执行事实记录（对齐审计规格 §5 PR-3.E）。 */
+export interface ExecutionRecord {
+  executionId: string;
+  parentCallId: string | null;
+  processId: string | null;
+  commandText: string;
+  commandDigest: Digest;
+  exitCode: number | null;
+  signal: string | null;
+  status: ExecutionStatus;
+  requiredForVerification: boolean;
+  expectedExitCodes: readonly number[];
+  sourceRefs: readonly string[];
+  lineNumber: number;
+}
+
+export interface ExecutionStatsSummary {
+  totalCount: number;
+  passedCount: number;
+  nonzeroExitCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  unknownCount: number;
+}
+
 export type RawRecordDisposition =
   | "kept_level0"
   | "folded_level1_narrative"
@@ -294,6 +321,10 @@ export interface CanonicalToolStepItem extends CanonicalItemBase {
   outputText: string;
   hasError: boolean;
   resultLineNumber: number | null;
+  exitCode?: number | null;
+  executionStatus?: ExecutionStatus;
+  childExecutionIds?: string[];
+  childExecutions?: ExecutionRecord[];
 }
 
 export interface CanonicalReasoningBlockItem extends CanonicalItemBase {
@@ -569,6 +600,8 @@ export interface SessionExtractionTrace {
   options: ResolvedProjectionOptions;
   rawLines: RawJsonlLineRecord[];
   canonicalItems: CanonicalTimelineItem[];
+  executionRecords: ExecutionRecord[];
+  executionStats: ExecutionStatsSummary;
   documentReader: DocumentReaderProjection;
   condensed: CondensedContextProjection;
   strictIntent: StrictIntentEvidenceProjection;

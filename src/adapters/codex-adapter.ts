@@ -1,18 +1,25 @@
 /**
- * Codex rollout transcript (.jsonl) 纯函数适配器（零 node:* 依赖）。
- * 兼容新旧 rollout 格式，优先使用 event_msg:user_message 与原生 phase 标记，
- * 按出现次数抵消 response_item 重复 envelope，并如实记录结构性缺口。
+ * Codex 双协议纯函数适配器（零 node:* 依赖）：
+ *  1. `codex.rollout.v2`：兼容新旧 rollout 格式，优先 event_msg:user_message 与原生 phase 标记，
+ *     一等解析 event_msg.item_completed(CommandExecution / AgentMessage) 与数组 custom_tool_call_output，
+ *     忠实向上传播嵌套非零退出码。
+ *  2. `codex.exec-json.v1`：支持 `codex exec --json` 事件流（thread.started / turn.* / item.started|completed / error）。
  */
 
+import { sha256Digest } from "../core/crypto-and-canonical-json.ts";
 import {
   isRealUserPrompt,
   normalizePromptExactCaseForEnvelopeDedup,
   parseProgrammaticPromptInjectionProvenanceBlock,
 } from "../core/redaction-and-noise.ts";
 import type {
+  AdapterDiagnostic,
+  ExecutionRecord,
+  ExecutionStatus,
   RawJsonlLineRecord,
   StructuredDecisionQuestion,
   StructuredDecisionResolutionState,
+  TranscriptDialect,
 } from "../core/schema.ts";
 import {
   asString,
@@ -42,19 +49,67 @@ const CODEX_KNOWN_STRUCTURAL_GAPS: readonly string[] = [
   "Codex 命令与补丁审批拒绝不落盘，因此无法产出 tool_use_rejection 信号",
 ];
 
-function safeParseJsonObject(raw: unknown): Record<string, unknown> | null {
-  if (isRecord(raw)) {
+function safeParseJsonValue(raw: unknown): unknown | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (typeof raw === "object") {
     return raw;
   }
-  if (typeof raw !== "string" || !raw.trim()) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) {
     return null;
   }
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return isRecord(parsed) ? parsed : null;
+    return JSON.parse(trimmed) as unknown;
   } catch {
     return null;
   }
+}
+
+function safeParseJsonObject(raw: unknown): Record<string, unknown> | null {
+  const parsed = safeParseJsonValue(raw);
+  return isRecord(parsed) ? parsed : null;
+}
+
+function normalizeCommandText(rawCmd: unknown): string {
+  if (typeof rawCmd === "string") {
+    return rawCmd;
+  }
+  if (Array.isArray(rawCmd)) {
+    return rawCmd
+      .map((part) => (typeof part === "string" ? part : String(part ?? "")))
+      .filter((s) => s.length > 0)
+      .join(" ");
+  }
+  return "";
+}
+
+function mapCodexExecutionStatus(
+  rawStatus: string | null,
+  exitCode: number | null,
+): ExecutionStatus {
+  const s = (rawStatus ?? "").trim().toLowerCase();
+  if (s === "cancelled" || s === "canceled") {
+    return "cancelled";
+  }
+  if (s === "in_progress" || s === "running" || s === "started") {
+    return "running";
+  }
+  if (s === "failed" || s === "error" || s === "rejected") {
+    return "failed";
+  }
+  if (exitCode !== null) {
+    return exitCode === 0 ? "passed" : "failed";
+  }
+  if (s === "completed" || s === "passed" || s === "succeeded") {
+    // 仅有外层 completed 但未观察到具体 exitCode 时不得臆断成功，标记 unknown
+    return "unknown";
+  }
+  return "unknown";
 }
 
 function isRealCodexUserText(text: string): boolean {
@@ -134,7 +189,6 @@ function applyCodexRequestUserInputOutput(
     if (!rawStr) {
       return { outcome: "error_or_empty" };
     }
-    // 识别显式取消/拒绝
     if (
       /user\s+(?:rejected|cancelled|canceled|declined|dismissed)/i.test(rawStr) ||
       (parsed &&
@@ -146,8 +200,6 @@ function applyCodexRequestUserInputOutput(
     ) {
       return { outcome: "rejected" };
     }
-    // Codex request_user_input 正常协议必定返回含 answers 映射的 JSON 对象；
-    // 损坏 JSON、空数组或非结构化工具模式提示不得猜成 answered 提升为高置信用户意图。
     return { outcome: "error_or_empty" };
   }
 
@@ -213,27 +265,119 @@ function applyCodexRequestUserInputOutput(
   return { outcome: anyAnswered ? "answered" : "error_or_empty" };
 }
 
+interface ExtractedStructuredExecOutcome {
+  exitCode: number | null;
+  status: ExecutionStatus;
+  commandText: string;
+  processId: string | null;
+}
+
+/**
+ * 仅从结构化 JSON 对象、数组及 Codex `[{ type: "input_text", text: "<json>" }]` 包装载荷中
+ * 提取真实结构化执行退出码，严禁对任意文本做全文正则搜索 `exit_code`。
+ */
+function extractStructuredExecOutcomes(outputRaw: unknown): {
+  outcomes: ExtractedStructuredExecOutcome[];
+  hasStructuredError: boolean;
+} {
+  const outcomes: ExtractedStructuredExecOutcome[] = [];
+  let hasStructuredError = false;
+
+  const inspectObject = (obj: Record<string, unknown>): void => {
+    const rawStatus = asString(obj.status);
+    // Promise.allSettled 包装项：fulfilled 仅说明 JS Promise 完成，必须检查内层 value.exit_code
+    if (rawStatus === "rejected") {
+      hasStructuredError = true;
+      outcomes.push({
+        exitCode: null,
+        status: "failed",
+        commandText: asString(obj.command) ?? stringifyCompact(obj.reason ?? "rejected", 160),
+        processId: null,
+      });
+      return;
+    }
+    if (rawStatus === "fulfilled" && isRecord(obj.value)) {
+      inspectObject(obj.value);
+      return;
+    }
+
+    const exitCode =
+      typeof obj.exit_code === "number"
+        ? obj.exit_code
+        : typeof obj.exitCode === "number"
+          ? obj.exitCode
+          : isRecord(obj.metadata) && typeof obj.metadata.exit_code === "number"
+            ? obj.metadata.exit_code
+            : isRecord(obj.metadata) && typeof obj.metadata.exitCode === "number"
+              ? obj.metadata.exitCode
+              : null;
+
+    const explicitErrFlag =
+      obj.is_error === true ||
+      obj.isError === true ||
+      rawStatus === "error" ||
+      rawStatus === "failed" ||
+      rawStatus === "cancelled" ||
+      rawStatus === "canceled";
+
+    if (exitCode !== null || explicitErrFlag) {
+      const status = mapCodexExecutionStatus(
+        explicitErrFlag ? (rawStatus ?? "failed") : rawStatus,
+        exitCode,
+      );
+      if (status === "failed" || status === "cancelled" || (exitCode !== null && exitCode !== 0)) {
+        hasStructuredError = true;
+      }
+      outcomes.push({
+        exitCode,
+        status,
+        commandText: normalizeCommandText(obj.command ?? obj.cmd ?? ""),
+        processId: asString(obj.process_id) ?? asString(obj.chunk_id) ?? null,
+      });
+    }
+  };
+
+  const visit = (val: unknown, depth: number): void => {
+    if (depth > 4 || val === null || val === undefined) {
+      return;
+    }
+    if (typeof val === "string") {
+      const parsed = safeParseJsonValue(val);
+      if (parsed !== null) {
+        visit(parsed, depth + 1);
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const elem of val) {
+        if (isRecord(elem) && elem.type === "input_text" && typeof elem.text === "string") {
+          const parsedInner = safeParseJsonValue(elem.text);
+          if (parsedInner !== null) {
+            visit(parsedInner, depth + 1);
+          }
+          continue;
+        }
+        visit(elem, depth + 1);
+      }
+      return;
+    }
+    if (isRecord(val)) {
+      inspectObject(val);
+    }
+  };
+
+  visit(outputRaw, 0);
+  return { outcomes, hasStructuredError };
+}
+
 function isCodexToolOutputError(toolKind: string, outputRaw: unknown, outputText: string): boolean {
-  const parsed = safeParseJsonObject(outputRaw);
-  if (parsed) {
-    if (
-      parsed.is_error === true ||
-      parsed.isError === true ||
-      asString(parsed.status) === "error" ||
-      asString(parsed.status) === "failed" ||
-      (typeof parsed.exit_code === "number" && parsed.exit_code !== 0) ||
-      (typeof parsed.exitCode === "number" && parsed.exitCode !== 0)
-    ) {
-      return true;
-    }
-    const meta = isRecord(parsed.metadata) ? parsed.metadata : null;
-    if (meta && typeof meta.exit_code === "number" && meta.exit_code !== 0) {
-      return true;
-    }
+  const { hasStructuredError } = extractStructuredExecOutcomes(outputRaw);
+  if (hasStructuredError) {
+    return true;
   }
-  // 启发式文本错误仅限命令执行类工具，避免误伤 read/grep 返回的源码正文
+  // 启发式文本退出码仅限命令执行类工具，避免误伤 read/grep 返回的源码正文
   if (toolKind === "command") {
-    return /^(?:Process exited with code|Command exited with code|Exit code:)\s*[1-9]/im.test(
+    return /^(?:Process exited with code|Command exited with code|Exit code:)\s*(?:-[1-9]\d*|[1-9]\d*)/im.test(
       outputText,
     );
   }
@@ -275,6 +419,352 @@ function isCodexLineHumanConversationAdvancing(val: Record<string, unknown>): bo
   return false;
 }
 
+function looksLikeCodexExecJson(parsedLines: ReturnType<typeof parseRawJsonlLines>): boolean {
+  let execHits = 0;
+  let rolloutHits = 0;
+  for (const line of parsedLines.slice(0, 60)) {
+    const val = line.value;
+    if (!val) continue;
+    const t = asString(val.type) ?? "";
+    if (
+      t === "thread.started" ||
+      t === "turn.started" ||
+      t === "turn.completed" ||
+      t === "turn.failed" ||
+      (t === "item.started" && isRecord(val.item)) ||
+      (t === "item.completed" && isRecord(val.item))
+    ) {
+      execHits += 1;
+    }
+    if (
+      t === "session_meta" ||
+      t === "turn_context" ||
+      t === "response_item" ||
+      t === "event_msg" ||
+      t === "compacted"
+    ) {
+      rolloutHits += 1;
+    }
+  }
+  return execHits > 0 && execHits >= rolloutHits;
+}
+
+/**
+ * 解析 `codex exec --json` 事件流（`codex.exec-json.v1`）：
+ * 按 (threadId, turnOrdinal, item.id) 配对 item.started / item.completed，
+ * 产出完整 assistant_message、tool_step 与一等 ExecutionRecord。
+ */
+export function parseCodexExecJsonTranscript(
+  jsonlText: string,
+  sourceFile = "<memory.stdout>",
+): AdapterParseOutput {
+  const parsedLines = parseRawJsonlLines(jsonlText);
+  const lineIndex = buildParsedLineIndex(parsedLines);
+  const rawLines: RawJsonlLineRecord[] = [];
+  const draftItems: AdapterDraftItem[] = [];
+  const executionRecords: ExecutionRecord[] = [];
+  const diagnostics: AdapterDiagnostic[] = [];
+
+  let sessionId: string | null = null;
+  let turnOrdinal = 0;
+
+  for (const line of parsedLines) {
+    const val = line.value;
+    if (!val) {
+      rawLines.push(makeInitialRawLineRecord(line, "parse_error", null));
+      continue;
+    }
+    const type = asString(val.type) ?? "unknown";
+    const itemType = isRecord(val.item) ? asString(val.item.type) : null;
+    const recordType = itemType ? `${type}:${itemType}` : type;
+    const ts = asTimestampIso(val.timestamp);
+    rawLines.push(makeInitialRawLineRecord(line, recordType, ts));
+  }
+
+  const rawLineByNo = new Map<number, RawJsonlLineRecord>();
+  for (const r of rawLines) {
+    rawLineByNo.set(r.lineNumber, r);
+  }
+
+  interface PendingExecItem {
+    pairKey: string;
+    itemId: string;
+    itemType: string;
+    startLine: number;
+    timestampIso: string | null;
+    commandText: string;
+    rawItem: Record<string, unknown>;
+    completed: boolean;
+  }
+
+  const pendingByKey = new Map<string, PendingExecItem>();
+
+  for (const line of parsedLines) {
+    const val = line.value;
+    if (!val) continue;
+    const rawRec = rawLineByNo.get(line.lineNumber)!;
+    const type = asString(val.type) ?? "unknown";
+    const ts = asTimestampIso(val.timestamp);
+
+    if (type === "thread.started") {
+      sessionId = asString(val.thread_id) ?? sessionId;
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "codex_exec_thread_started";
+      rawRec.dispositionDetail = "Codex exec-json 线程启动元数据";
+      continue;
+    }
+
+    if (type === "turn.started") {
+      turnOrdinal += 1;
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "codex_exec_turn_started";
+      rawRec.dispositionDetail = `Codex exec-json 第 ${turnOrdinal} 轮开始`;
+      continue;
+    }
+
+    if (type === "turn.completed") {
+      rawRec.disposition = "removed_noise_or_meta";
+      rawRec.dispositionReason = "codex_exec_turn_completed";
+      rawRec.dispositionDetail = "Codex exec-json 轮次完成及用量汇总";
+      continue;
+    }
+
+    if (type === "turn.failed" || type === "error") {
+      const errMsg =
+        asString(val.message) ??
+        (isRecord(val.error) ? asString(val.error.message) : null) ??
+        stringifyCompact(val, 300);
+      diagnostics.push({
+        code: "parse_warning",
+        subcode: type === "turn.failed" ? "codex_turn_failed" : "codex_stream_error",
+        severity: "error",
+        message: `Codex exec-json 报告错误 (${type})：${errMsg}`,
+        lineNumbers: [line.lineNumber],
+      });
+      draftItems.push({
+        kind: "system_event",
+        timestampIso: ts,
+        systemKind: type,
+        summary: `Codex ${type}: ${errMsg.slice(0, 120)}`,
+        text: errMsg,
+        dispositionReason: `codex_exec_${type.replace(/\./g, "_")}`,
+        isDuplicateEnvelope: false,
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], `line-${line.lineNumber}`),
+        rawLineNumbers: [line.lineNumber],
+      });
+      continue;
+    }
+
+    if ((type === "item.started" || type === "item.completed") && isRecord(val.item)) {
+      const item = val.item;
+      const itemId = asString(item.id) ?? `line-${line.lineNumber}`;
+      const itemType = asString(item.type) ?? "unknown";
+      const pairKey = `${sessionId ?? "no-thread"}|t${turnOrdinal}|${itemId}`;
+
+      if (type === "item.started") {
+        pendingByKey.set(pairKey, {
+          pairKey,
+          itemId,
+          itemType,
+          startLine: line.lineNumber,
+          timestampIso: ts,
+          commandText: normalizeCommandText(item.command),
+          rawItem: item,
+          completed: false,
+        });
+        rawRec.dispositionReason = `codex_exec_item_started:${itemType}`;
+        rawRec.dispositionDetail = `Codex exec-json 开始项 (${itemType}: ${itemId})`;
+        continue;
+      }
+
+      // type === "item.completed"
+      const started = pendingByKey.get(pairKey);
+      if (started) {
+        started.completed = true;
+      }
+      const spanLines = started
+        ? [started.startLine, line.lineNumber]
+        : [line.lineNumber];
+      const locator = `turn-${turnOrdinal}:${itemId}`;
+
+      if (itemType === "agent_message") {
+        const text = (asString(item.text) ?? "").trim();
+        if (text) {
+          draftItems.push({
+            kind: "assistant_message",
+            timestampIso: ts ?? started?.timestampIso ?? null,
+            text,
+            nativePhase: null,
+            accompaniedToolNames: [],
+            precedesDecisionTool: false,
+            sourceSpan: spanFromLines(lineIndex, spanLines, locator),
+            rawLineNumbers: spanLines,
+          });
+        }
+        continue;
+      }
+
+      if (itemType === "reasoning") {
+        const text = (asString(item.text) ?? asString(item.summary) ?? "").trim();
+        if (text) {
+          draftItems.push({
+            kind: "reasoning_block",
+            timestampIso: ts ?? started?.timestampIso ?? null,
+            summary: summarizeReasoningText(text),
+            text,
+            sourceSpan: spanFromLines(lineIndex, spanLines, locator),
+            rawLineNumbers: spanLines,
+          });
+        }
+        continue;
+      }
+
+      if (itemType === "command_execution") {
+        const cmdText = normalizeCommandText(item.command) || started?.commandText || "";
+        const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
+        const rawStatus = asString(item.status);
+        const execStatus = mapCodexExecutionStatus(rawStatus, exitCode);
+        const signal = asString(item.signal);
+        const outputText = asString(item.aggregated_output) ?? asString(item.output) ?? "";
+        const hasError =
+          execStatus === "failed" ||
+          execStatus === "cancelled" ||
+          execStatus === "running" ||
+          (exitCode !== null && exitCode !== 0);
+
+        const execRecord: ExecutionRecord = {
+          executionId: `${sessionId ?? "exec"}:t${turnOrdinal}:${itemId}`,
+          parentCallId: locator,
+          processId: asString(item.process_id),
+          commandText: cmdText,
+          commandDigest: sha256Digest(cmdText),
+          exitCode,
+          signal,
+          status: execStatus,
+          requiredForVerification: true,
+          expectedExitCodes: [0],
+          sourceRefs: spanLines.map((ln) => `stdout:L${ln}`),
+          lineNumber: line.lineNumber,
+        };
+        executionRecords.push(execRecord);
+
+        draftItems.push({
+          kind: "tool_step",
+          timestampIso: ts ?? started?.timestampIso ?? null,
+          toolCallId: locator,
+          toolName: "command_execution",
+          toolKind: "command",
+          targetSummary: summarizeToolTarget("command_execution", { command: cmdText }),
+          touchedFiles: extractTouchedFilesFromArgs({ command: cmdText }),
+          inputText: cmdText,
+          outputText,
+          hasError,
+          resultLineNumber: line.lineNumber,
+          exitCode,
+          executionStatus: execStatus,
+          childExecutions: [execRecord],
+          sourceSpan: spanFromLines(lineIndex, spanLines, locator),
+          rawLineNumbers: spanLines,
+        });
+        continue;
+      }
+
+      // file_change / mcp_tool_call / web_search 等工具事件
+      const toolName = asString(item.tool) ?? asString(item.name) ?? itemType;
+      const rawStatus = asString(item.status);
+      const hasError =
+        rawStatus === "failed" ||
+        rawStatus === "error" ||
+        rawStatus === "cancelled" ||
+        Boolean(item.error);
+      draftItems.push({
+        kind: "tool_step",
+        timestampIso: ts ?? started?.timestampIso ?? null,
+        toolCallId: locator,
+        toolName,
+        toolKind: classifyToolKind(toolName),
+        targetSummary: summarizeToolTarget(toolName, item),
+        touchedFiles: extractTouchedFilesFromArgs(item),
+        inputText: stringifyCompact(item.arguments ?? item.changes ?? item),
+        outputText: stringifyCompact(item.result ?? item.output ?? item.error ?? ""),
+        hasError,
+        resultLineNumber: line.lineNumber,
+        sourceSpan: spanFromLines(lineIndex, spanLines, locator),
+        rawLineNumbers: spanLines,
+      });
+      continue;
+    }
+
+    rawRec.disposition = "removed_noise_or_meta";
+    rawRec.dispositionReason = `codex_exec_unmapped:${type}`;
+  }
+
+  // 未闭合的 item.started 不得默认为通过，标为 running / hasError=true
+  for (const pending of pendingByKey.values()) {
+    if (pending.completed) continue;
+    const locator = pending.pairKey;
+    if (pending.itemType === "command_execution") {
+      const execRecord: ExecutionRecord = {
+        executionId: pending.pairKey,
+        parentCallId: locator,
+        processId: null,
+        commandText: pending.commandText,
+        commandDigest: sha256Digest(pending.commandText),
+        exitCode: null,
+        signal: null,
+        status: "running",
+        requiredForVerification: true,
+        expectedExitCodes: [0],
+        sourceRefs: [`stdout:L${pending.startLine}`],
+        lineNumber: pending.startLine,
+      };
+      executionRecords.push(execRecord);
+      diagnostics.push({
+        code: "incomplete_step",
+        subcode: "codex_unclosed_command_execution",
+        severity: "warning",
+        message: `Codex exec-json 命令 ${pending.itemId} 未收到 item.completed，标记为 running`,
+        lineNumbers: [pending.startLine],
+      });
+      draftItems.push({
+        kind: "tool_step",
+        timestampIso: pending.timestampIso,
+        toolCallId: locator,
+        toolName: "command_execution",
+        toolKind: "command",
+        targetSummary: summarizeToolTarget("command_execution", { command: pending.commandText }),
+        touchedFiles: extractTouchedFilesFromArgs({ command: pending.commandText }),
+        inputText: pending.commandText,
+        outputText: "[incomplete: item.started without matching item.completed]",
+        hasError: true,
+        resultLineNumber: null,
+        exitCode: null,
+        executionStatus: "running",
+        childExecutions: [execRecord],
+        sourceSpan: spanFromLines(lineIndex, [pending.startLine], locator),
+        rawLineNumbers: [pending.startLine],
+      });
+    }
+  }
+
+  draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);
+
+  return {
+    harness: "codex",
+    dialect: "codex.exec-json.v1",
+    sessionId,
+    cwd: null,
+    gitBranch: null,
+    modelId: null,
+    sourceFile,
+    knownStructuralGaps: [...CODEX_KNOWN_STRUCTURAL_GAPS],
+    diagnostics,
+    executionRecords,
+    rawLines,
+    draftItems,
+  };
+}
+
 interface PendingCodexCall {
   callId: string;
   toolName: string;
@@ -284,6 +774,7 @@ interface PendingCodexCall {
   timestampIso: string | null;
   resolved: boolean;
   toolStepDraft?: AdapterDraftToolStep;
+  childExecutions: ExecutionRecord[];
 }
 
 export function parseCodexTranscript(
@@ -291,18 +782,24 @@ export function parseCodexTranscript(
   sourceFile = "<memory.jsonl>",
 ): AdapterParseOutput {
   const parsedLines = parseRawJsonlLines(jsonlText);
+  if (looksLikeCodexExecJson(parsedLines)) {
+    return parseCodexExecJsonTranscript(jsonlText, sourceFile);
+  }
+
   const lineIndex = buildParsedLineIndex(parsedLines);
   const rawLines: RawJsonlLineRecord[] = [];
   const draftItems: AdapterDraftItem[] = [];
+  const executionRecords: ExecutionRecord[] = [];
+  const diagnostics: AdapterDiagnostic[] = [];
 
   let sessionId: string | null = null;
   let cwd: string | null = null;
   let gitBranch: string | null = null;
   let modelId: string | null = null;
 
-  // 第一遍：统计 event_msg:user_message 与 response_item:assistant 出现次数，用于精确抵消重复 envelope
   const eventUserMsgQuota = new Map<string, number>();
   const responseAssistantQuota = new Map<string, number>();
+  const itemCompletedAssistantQuota = new Map<string, number>();
 
   for (const line of parsedLines) {
     const val = line.value;
@@ -313,7 +810,15 @@ export function parseCodexTranscript(
     const outerType = asString(val.type) ?? "unknown";
     const payload = isRecord(val.payload) ? val.payload : null;
     const payloadType = payload ? asString(payload.type) : null;
-    const recordType = payloadType ? `${outerType}:${payloadType}` : outerType;
+    const nestedItemType =
+      payloadType === "item_completed" && payload && isRecord(payload.item)
+        ? asString(payload.item.type)
+        : null;
+    const recordType = nestedItemType
+      ? `${outerType}:${payloadType}:${nestedItemType}`
+      : payloadType
+        ? `${outerType}:${payloadType}`
+        : outerType;
     const ts = asTimestampIso(val.timestamp) ?? asTimestampIso(payload?.timestamp);
     rawLines.push(makeInitialRawLineRecord(line, recordType, ts));
 
@@ -346,6 +851,7 @@ export function parseCodexTranscript(
       if (text) {
         const key = normalizePromptExactCaseForEnvelopeDedup(text);
         responseAssistantQuota.set(key, (responseAssistantQuota.get(key) ?? 0) + 1);
+        itemCompletedAssistantQuota.set(key, (itemCompletedAssistantQuota.get(key) ?? 0) + 1);
       }
     }
   }
@@ -356,8 +862,18 @@ export function parseCodexTranscript(
   }
 
   const pendingCalls = new Map<string, PendingCodexCall>();
+  const activeCallOrder: PendingCodexCall[] = [];
 
-  // 辅助：查看一条 assistant 消息之后到下一条用户输入前是否有紧随工具调用
+  const findLatestActiveExecParent = (): PendingCodexCall | null => {
+    for (let idx = activeCallOrder.length - 1; idx >= 0; idx -= 1) {
+      const candidate = activeCallOrder[idx]!;
+      if (!candidate.resolved && candidate.toolStepDraft && candidate.toolName !== "request_user_input") {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
   const lookaheadNextToolNames = (startIdx: number): { names: string[]; precedesDecision: boolean } => {
     const names: string[] = [];
     for (let j = startIdx + 1; j < parsedLines.length; j += 1) {
@@ -535,6 +1051,124 @@ export function parseCodexTranscript(
         continue;
       }
 
+      // PR-3 一等解析 event_msg.item_completed（CommandExecution / AgentMessage）
+      if (payloadType === "item_completed" && isRecord(payload.item)) {
+        const item = payload.item;
+        const itemType = asString(item.type) ?? "";
+
+        if (itemType === "CommandExecution") {
+          const execId = asString(item.id) ?? `cmd-line-${line.lineNumber}`;
+          const processId = asString(item.process_id);
+          const cmdText = normalizeCommandText(item.command);
+          const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
+          const signal = asString(item.signal);
+          const rawStatus = asString(item.status);
+          const execStatus = mapCodexExecutionStatus(rawStatus, exitCode);
+          const parent = findLatestActiveExecParent();
+
+          const execRecord: ExecutionRecord = {
+            executionId: execId,
+            parentCallId: parent?.callId ?? null,
+            processId,
+            commandText: cmdText,
+            commandDigest: sha256Digest(cmdText),
+            exitCode,
+            signal,
+            status: execStatus,
+            requiredForVerification: true,
+            expectedExitCodes: [0],
+            sourceRefs: [`rollout:L${line.lineNumber}`],
+            lineNumber: line.lineNumber,
+          };
+          executionRecords.push(execRecord);
+
+          const isExecError =
+            execStatus === "failed" ||
+            execStatus === "cancelled" ||
+            execStatus === "running" ||
+            (exitCode !== null && exitCode !== 0);
+
+          if (parent && parent.toolStepDraft) {
+            parent.childExecutions.push(execRecord);
+            parent.toolStepDraft.childExecutions = [...parent.childExecutions];
+            parent.toolStepDraft.rawLineNumbers.push(line.lineNumber);
+            if (isExecError) {
+              parent.toolStepDraft.hasError = true;
+              parent.toolStepDraft.executionStatus =
+                execStatus === "cancelled" ? "cancelled" : "failed";
+              if (exitCode !== null && exitCode !== 0) {
+                parent.toolStepDraft.exitCode = exitCode;
+              }
+            } else if (!parent.toolStepDraft.hasError && parent.toolStepDraft.executionStatus === undefined) {
+              parent.toolStepDraft.executionStatus = execStatus;
+              parent.toolStepDraft.exitCode = exitCode;
+            }
+            parent.toolStepDraft.sourceSpan = spanFromLines(
+              lineIndex,
+              parent.toolStepDraft.rawLineNumbers,
+              parent.callId,
+            );
+            rawRec.dispositionReason = "codex_command_execution_child";
+            rawRec.dispositionDetail = `Codex 一等 CommandExecution (${execId}, status=${execStatus}, exit_code=${exitCode ?? "null"}) 归属父调用 ${parent.callId}`;
+          } else {
+            const aggOut = asString(item.aggregated_output) ?? "";
+            draftItems.push({
+              kind: "tool_step",
+              timestampIso: ts,
+              toolCallId: execId,
+              toolName: "CommandExecution",
+              toolKind: "command",
+              targetSummary: summarizeToolTarget("CommandExecution", { command: cmdText }),
+              touchedFiles: extractTouchedFilesFromArgs({ command: cmdText }),
+              inputText: cmdText,
+              outputText: aggOut,
+              hasError: isExecError,
+              resultLineNumber: line.lineNumber,
+              exitCode,
+              executionStatus: execStatus,
+              childExecutions: [execRecord],
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], execId),
+              rawLineNumbers: [line.lineNumber],
+            });
+          }
+          continue;
+        }
+
+        if (itemType === "AgentMessage") {
+          const contentArr = Array.isArray(item.content) ? item.content : [];
+          const msgText =
+            (asString(item.text) ??
+              contentArr
+                .map((c) => (isRecord(c) && typeof c.text === "string" ? c.text : ""))
+                .filter(Boolean)
+                .join("\n"))
+              .trim();
+          if (msgText) {
+            const key = normalizePromptExactCaseForEnvelopeDedup(msgText);
+            const quota = itemCompletedAssistantQuota.get(key) ?? 0;
+            if (quota > 0) {
+              itemCompletedAssistantQuota.set(key, quota - 1);
+              rawRec.disposition = "removed_duplicate_envelope";
+              rawRec.dispositionReason = "codex_duplicate_item_completed_agent_message";
+              rawRec.dispositionDetail = "与 response_item:message 重复的 item_completed(AgentMessage)，按次抵消";
+              continue;
+            }
+            const look = lookaheadNextToolNames(i);
+            draftItems.push({
+              kind: "assistant_message",
+              timestampIso: ts,
+              text: msgText,
+              nativePhase: asString(item.phase),
+              accompaniedToolNames: look.names,
+              precedesDecisionTool: look.precedesDecision,
+              sourceSpan: spanFromLines(lineIndex, [line.lineNumber], asString(item.id) ?? locator),
+              rawLineNumbers: [line.lineNumber],
+            });
+            continue;
+          }
+        }
+      }
+
       rawRec.disposition = "removed_noise_or_meta";
       rawRec.dispositionReason = `codex_event_metadata:${payloadType ?? "unknown"}`;
       rawRec.dispositionDetail = `Codex 事件流元记录 (${payloadType ?? "unknown"})`;
@@ -666,6 +1300,7 @@ export function parseCodexTranscript(
           lineNumber: line.lineNumber,
           timestampIso: ts,
           resolved: false,
+          childExecutions: [],
         };
 
         if (toolName !== "request_user_input") {
@@ -689,6 +1324,7 @@ export function parseCodexTranscript(
         }
 
         pendingCalls.set(callId, pending);
+        activeCallOrder.push(pending);
         continue;
       }
 
@@ -697,6 +1333,7 @@ export function parseCodexTranscript(
         const pending = pendingCalls.get(callId);
         const outputRaw = payload.output;
         const outputText = stringifyCompact(outputRaw);
+        const structured = extractStructuredExecOutcomes(outputRaw);
 
         if (pending) {
           pending.resolved = true;
@@ -728,35 +1365,124 @@ export function parseCodexTranscript(
             continue;
           }
           if (pending.toolStepDraft) {
-            pending.toolStepDraft.outputText = outputText;
-            pending.toolStepDraft.resultLineNumber = line.lineNumber;
-            pending.toolStepDraft.hasError = isCodexToolOutputError(
-              pending.toolStepDraft.toolKind,
-              outputRaw,
-              outputText,
+            const step = pending.toolStepDraft;
+            step.outputText = outputText;
+            step.resultLineNumber = line.lineNumber;
+            step.rawLineNumbers.push(line.lineNumber);
+
+            // 若尚未通过原生 event_msg.item_completed 收集到子执行，但包装数组/对象包含结构化退出码，补齐 ExecutionRecord
+            if (pending.childExecutions.length === 0 && structured.outcomes.length > 0) {
+              for (let idx = 0; idx < structured.outcomes.length; idx += 1) {
+                const outcome = structured.outcomes[idx]!;
+                const cmdText = outcome.commandText || step.inputText;
+                const rec: ExecutionRecord = {
+                  executionId: `${callId}:out-${idx}`,
+                  parentCallId: callId,
+                  processId: outcome.processId,
+                  commandText: cmdText,
+                  commandDigest: sha256Digest(cmdText),
+                  exitCode: outcome.exitCode,
+                  signal: null,
+                  status: outcome.status,
+                  requiredForVerification: true,
+                  expectedExitCodes: [0],
+                  sourceRefs: [`rollout:L${line.lineNumber}`],
+                  lineNumber: line.lineNumber,
+                };
+                pending.childExecutions.push(rec);
+                executionRecords.push(rec);
+              }
+              step.childExecutions = [...pending.childExecutions];
+            }
+
+            const hasChildError = pending.childExecutions.some(
+              (c) =>
+                c.status === "failed" ||
+                c.status === "cancelled" ||
+                c.status === "running" ||
+                (c.exitCode !== null && c.exitCode !== 0),
             );
-            pending.toolStepDraft.rawLineNumbers.push(line.lineNumber);
-            pending.toolStepDraft.sourceSpan = spanFromLines(
+            const outputErr = isCodexToolOutputError(step.toolKind, outputRaw, outputText);
+            step.hasError = step.hasError || hasChildError || outputErr;
+
+            if (pending.childExecutions.length > 0) {
+              const firstFailed = pending.childExecutions.find(
+                (c) => c.status === "failed" || (c.exitCode !== null && c.exitCode !== 0),
+              );
+              if (firstFailed) {
+                step.exitCode = firstFailed.exitCode;
+                step.executionStatus = firstFailed.status;
+              } else if (pending.childExecutions.every((c) => c.status === "passed")) {
+                step.exitCode = 0;
+                step.executionStatus = "passed";
+              } else {
+                step.executionStatus = "unknown";
+              }
+            } else if (step.toolKind === "command") {
+              // 既无原生 CommandExecution 也无结构化退出码：严禁凭 "Script completed" 推断成功
+              if (outputErr) {
+                step.executionStatus = "failed";
+              } else if (step.executionStatus === undefined) {
+                step.executionStatus = "unknown";
+              }
+            }
+
+            step.sourceSpan = spanFromLines(
               lineIndex,
-              pending.toolStepDraft.rawLineNumbers,
+              step.rawLineNumbers,
               callId,
             );
             continue;
           }
         }
 
+        // 修复原第 748-762 行未配对输出硬编码 hasError: false 的漏洞
+        const unpairedToolName = pending?.toolName ?? "codex_tool_output";
+        const unpairedToolKind = classifyToolKind(unpairedToolName);
+        const unpairedHasError = isCodexToolOutputError(unpairedToolKind, outputRaw, outputText);
+        const unpairedChildren: ExecutionRecord[] = [];
+        for (let idx = 0; idx < structured.outcomes.length; idx += 1) {
+          const outcome = structured.outcomes[idx]!;
+          const rec: ExecutionRecord = {
+            executionId: `${callId}:unpaired-${idx}`,
+            parentCallId: callId,
+            processId: outcome.processId,
+            commandText: outcome.commandText,
+            commandDigest: sha256Digest(outcome.commandText),
+            exitCode: outcome.exitCode,
+            signal: null,
+            status: outcome.status,
+            requiredForVerification: true,
+            expectedExitCodes: [0],
+            sourceRefs: [`rollout:L${line.lineNumber}`],
+            lineNumber: line.lineNumber,
+          };
+          unpairedChildren.push(rec);
+          executionRecords.push(rec);
+        }
+
         draftItems.push({
           kind: "tool_step",
           timestampIso: ts,
           toolCallId: callId,
-          toolName: pending?.toolName ?? "codex_tool_output",
-          toolKind: classifyToolKind(pending?.toolName ?? "other"),
+          toolName: unpairedToolName,
+          toolKind: unpairedToolKind,
           targetSummary: pending?.toolName ?? "unpaired output",
           touchedFiles: [],
           inputText: "",
           outputText,
-          hasError: false,
+          hasError: unpairedHasError,
           resultLineNumber: line.lineNumber,
+          ...(unpairedChildren.length > 0
+            ? {
+                childExecutions: unpairedChildren,
+                exitCode:
+                  unpairedChildren.find((c) => c.exitCode !== null && c.exitCode !== 0)?.exitCode ??
+                  unpairedChildren[0]?.exitCode ??
+                  null,
+                executionStatus: unpairedHasError ? "failed" : unpairedChildren[0]?.status,
+              }
+            : {}),
           sourceSpan: spanFromLines(lineIndex, [line.lineNumber], callId),
           rawLineNumbers: [line.lineNumber],
         });
@@ -799,14 +1525,19 @@ export function parseCodexTranscript(
 
   draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);
 
+  const dialect: TranscriptDialect = "codex.rollout.v2";
+
   return {
     harness: "codex",
+    dialect,
     sessionId,
     cwd,
     gitBranch,
     modelId,
     sourceFile,
     knownStructuralGaps: [...CODEX_KNOWN_STRUCTURAL_GAPS],
+    diagnostics,
+    executionRecords,
     rawLines,
     draftItems,
   };
