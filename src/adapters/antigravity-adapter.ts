@@ -20,6 +20,7 @@ import type {
   StructuredDecisionResolutionState,
   TranscriptDialect,
 } from "../core/schema.ts";
+import { ANTIGRAVITY_STREAM_KNOWN_STEP_TYPES } from "./known-record-types.ts";
 import {
   asString,
   asTimestampIso,
@@ -673,12 +674,20 @@ export function parseAntigravityStreamJsonTranscript(
         existing.state = state;
       }
 
-      claimRawLineAsMetadata(rawRec, {
-        disposition: "removed_noise_or_meta",
-        reasonCode: "antigravity_stream_step_update",
-        upstreamValue: `${stepType}:${state.toLowerCase()}`,
-        detail: `Antigravity stream-json step_update（step=${stepIndex}, type=${stepType}, state=${state}）`,
-      });
+      if (ANTIGRAVITY_STREAM_KNOWN_STEP_TYPES.has(stepType)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "antigravity_stream_step_update",
+          upstreamValue: `${stepType}:${state.toLowerCase()}`,
+          detail: `Antigravity stream-json step_update（step=${stepIndex}, type=${stepType}, state=${state}）`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          stepType,
+          `未在 Antigravity stream-json 已知白名单中的 step_type (${stepType})`,
+        );
+      }
       continue;
     }
 
@@ -1012,6 +1021,11 @@ export function parseAntigravityTranscript(
       const { contextSummary, userRequestBody } = unwrapAntigravityUserInput(content);
 
       if (contextSummary) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "antigravity_compaction_context_summary",
+          detail: "Compaction 恢复注入的 <CONTEXT_SUMMARY> 上下文摘要",
+        });
         draftItems.push({
           kind: "system_event",
           timestampIso: ts,
@@ -1146,6 +1160,13 @@ export function parseAntigravityTranscript(
             toolStepDraft: step,
           });
         }
+      }
+      if (!thinking.trim() && !content && rawToolCalls.length === 0) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "antigravity_empty_planner_response",
+          detail: "Antigravity 空 PLANNER_RESPONSE 记录",
+        });
       }
       continue;
     }

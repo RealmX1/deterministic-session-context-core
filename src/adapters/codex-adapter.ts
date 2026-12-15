@@ -22,6 +22,7 @@ import type {
   TranscriptDialect,
 } from "../core/schema.ts";
 import {
+  CODEX_EXEC_KNOWN_ITEM_TYPES,
   CODEX_KNOWN_EVENT_METADATA_TYPES,
   CODEX_KNOWN_RESPONSE_ITEM_META_TYPES,
 } from "./known-record-types.ts";
@@ -553,6 +554,11 @@ export function parseCodexExecJsonTranscript(
         message: `Codex exec-json 报告错误 (${type})：${errMsg}`,
         lineNumbers: [line.lineNumber],
       });
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: type === "turn.failed" ? "codex_exec_turn_failed" : "codex_exec_error",
+        detail: `Codex exec-json 错误事件 (${type})`,
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
@@ -571,6 +577,14 @@ export function parseCodexExecJsonTranscript(
       const item = val.item;
       const itemId = asString(item.id) ?? `line-${line.lineNumber}`;
       const itemType = asString(item.type) ?? "unknown";
+      if (!CODEX_EXEC_KNOWN_ITEM_TYPES.has(itemType)) {
+        markRawLineUnrecognized(
+          rawRec,
+          itemType,
+          `未在 Codex exec-json 已知白名单中的 item.type (${itemType})`,
+        );
+        continue;
+      }
       const pairKey = `${sessionId ?? "no-thread"}|t${turnOrdinal}|${itemId}`;
 
       if (type === "item.started") {
@@ -615,6 +629,12 @@ export function parseCodexExecJsonTranscript(
             precedesDecisionTool: false,
             sourceSpan: spanFromLines(lineIndex, spanLines, locator),
             rawLineNumbers: spanLines,
+          });
+        } else {
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode: "codex_empty_agent_message",
+            detail: "Codex exec-json 空 agent_message 完成帧",
           });
         }
         continue;
@@ -1087,6 +1107,13 @@ export function parseCodexTranscript(
             text,
             sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
+          });
+        } else {
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode: "codex_event_metadata",
+            upstreamValue: "agent_reasoning",
+            detail: "Codex 空 agent_reasoning 事件",
           });
         }
         continue;

@@ -40,14 +40,23 @@ function collectTsFilesRecursively(dir: string): string[] {
 }
 
 function extractModuleSpecifiers(source: string): string[] {
+  // 先剥离块注释与整行注释，防止 `/* note */ import ...` 或注释内伪语句干扰
+  const stripped = source
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/^\s*\/\/.*$/gm, "");
   const specs: string[] = [];
   const patterns = [
-    /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g,
-    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
-    /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g,
+    // 副作用导入：import "node:fs";
+    /(?:^|[;\n])\s*import\s+["']([^"']+)["']/g,
+    // 常规、多行花括号、以及默认 + 具名/命名空间混合导入（如 import fs, { readFileSync } from "node:fs"）
+    /(?:^|[;\n])\s*(?:import|export)\s+(?:type\s+)?(?:[A-Za-z0-9_$]+\s*,\s*)?(?:\*\s+as\s+[A-Za-z0-9_$]+|\{[^}]*\}|[A-Za-z0-9_$]+)\s+from\s+["']([^"']+)["']/g,
+    // 动态 import(...)（含反引号模板字面量）
+    /\bimport\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g,
+    // require(...)
+    /\brequire\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g,
   ];
   for (const re of patterns) {
-    for (const match of source.matchAll(re)) {
+    for (const match of stripped.matchAll(re)) {
       if (match[1]) specs.push(match[1]);
     }
   }
@@ -55,6 +64,18 @@ function extractModuleSpecifiers(source: string): string[] {
 }
 
 test("静态架构红线：纯模块零 node:* 与内置导入、零 runtime 依赖、quality 不依赖 bundle/cli", () => {
+  // 反向自检：确保副作用导入、默认+具名混合导入、前置块注释与模板字面量动态导入均无法绕过扫描正则
+  const sideEffectProbe = [
+    `import "node:fs";`,
+    `import fsMod, { readFileSync } from "node:fs";`,
+    `/* comment */ import { x } from "../bundle/index.ts";`,
+    `import { ok } from "./schema.ts";`,
+    `const p = import(\`../cli/index.ts\`);`,
+  ].join("\n");
+  const probeSpecs = extractModuleSpecifiers(sideEffectProbe);
+  assert.equal(probeSpecs.filter((s) => s === "node:fs").length, 2, "必须检出副作用与混合导入 node:fs");
+  assert.ok(probeSpecs.includes("../bundle/index.ts"), "必须检出前置块注释后的 bundle 导入");
+  assert.ok(probeSpecs.includes("../cli/index.ts"), "必须检出反引号动态 import");
   const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, "package.json"), "utf8")) as {
     dependencies?: Record<string, string>;
   };

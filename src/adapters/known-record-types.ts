@@ -63,6 +63,29 @@ export const CODEX_KNOWN_EVENT_METADATA_TYPES: ReadonlySet<string> = new Set([
   "plan_update",
   "mcp_startup_update",
   "mcp_startup_complete",
+  "item_completed",
+]);
+
+/** Codex exec-json.v1 中 item.started / item.completed 已知 item.type（来源：Codex exec --json 协议） */
+export const CODEX_EXEC_KNOWN_ITEM_TYPES: ReadonlySet<string> = new Set([
+  "agent_message",
+  "reasoning",
+  "command_execution",
+  "file_change",
+  "mcp_tool_call",
+  "web_search",
+  "todo_list",
+  "error",
+]);
+
+/** Antigravity stream-json.v1 中 step_update 已知且受状态机/元事件支持的 step_type */
+export const ANTIGRAVITY_STREAM_KNOWN_STEP_TYPES: ReadonlySet<string> = new Set([
+  "user_input",
+  "tool",
+  "agent_response",
+  "thinking",
+  "status",
+  "checkpoint",
 ]);
 
 /** Codex rollout.v2 中 response_item.payload.type 已知元记录类型（来源：Codex Responses API） */
@@ -99,6 +122,8 @@ export const KIMI_KNOWN_LOOP_LIFECYCLE_EVENTS: ReadonlySet<string> = new Set([
 
 /** Kimi Code 已知顶层会话/用量元数据 type（来源：Kimi wire.jsonl） */
 export const KIMI_KNOWN_TOP_LEVEL_META_TYPES: ReadonlySet<string> = new Set([
+  "metadata",
+  "environment.set_binding",
   "session.init",
   "session.end",
   "session.meta",

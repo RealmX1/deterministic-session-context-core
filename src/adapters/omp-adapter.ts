@@ -267,6 +267,11 @@ export function parseOmpTranscript(
         continue;
       }
       if (!Array.isArray(content)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "omp_empty_message_payload",
+          detail: "OMP/Pi assistant 消息内容为空",
+        });
         continue;
       }
 
@@ -294,6 +299,8 @@ export function parseOmpTranscript(
             name,
             args: block.arguments ?? block.args ?? {},
           });
+        } else if (bType !== "text" && bType !== "image") {
+          rawRec.unrecognizedContentBlocks += 1;
         }
       }
 
@@ -341,6 +348,18 @@ export function parseOmpTranscript(
         };
         toolStepByCallId.set(tc.callId, step);
         draftItems.push(step);
+      }
+      if (
+        thinkingParts.length === 0 &&
+        textParts.length === 0 &&
+        toolCallsInMsg.length === 0 &&
+        rawRec.unrecognizedContentBlocks === 0
+      ) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "omp_empty_message_payload",
+          detail: "OMP/Pi assistant 内容数组无有效文本/思考/工具项",
+        });
       }
       continue;
     }

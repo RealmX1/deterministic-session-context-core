@@ -115,6 +115,8 @@ export interface AntigravityFusionResult {
   /** 真实人类工具拒绝事件计数（headless auto-denial 绝不计入）。 */
   humanToolRejectionCount: number;
   parsedOutput: AntigravityParseOutput;
+  /** 融合中未作为主输出的其他已解析 JSONL 来源（stdout / resume stdout），供质量观测对齐全来源分子分母与流式漂移。 */
+  secondaryParsedOutputs?: readonly AntigravityParseOutput[];
   diagnostics: AdapterDiagnostic[];
 }
 
@@ -560,6 +562,25 @@ export function fuseAntigravitySources(input: AntigravityFusionInput): Antigravi
 
   // 主输出优先以信息更丰富的 native transcript 为骨架（缺失时使用 stdout），并挂载融合冲突与诊断
   const primaryBase = nativeParsed ?? stdoutParsed!;
+  const secondaryParsedOutputs: AntigravityParseOutput[] = [];
+  if (nativeParsed && stdoutParsed) {
+    secondaryParsedOutputs.push(stdoutParsed);
+  }
+  for (let rIdx = 0; rIdx < (input.resumeInvocations ?? []).length; rIdx += 1) {
+    const resume = input.resumeInvocations![rIdx]!;
+    if (resume.stdoutJsonl && resume.stdoutJsonl.trim().length > 0) {
+      secondaryParsedOutputs.push(
+        parseAntigravityStreamJsonTranscript(
+          resume.stdoutJsonl,
+          resume.stdoutSourceFile ?? `<antigravity-resume-stdout-${rIdx}.jsonl>`,
+          {
+            explicitSessionId: input.explicitSessionId ?? sessionId,
+            invocationId: resume.invocationId,
+          },
+        ),
+      );
+    }
+  }
   const mergedOutput: AntigravityParseOutput = {
     ...primaryBase,
     sessionId,
@@ -584,6 +605,7 @@ export function fuseAntigravitySources(input: AntigravityFusionInput): Antigravi
     capabilityManifest,
     humanToolRejectionCount,
     parsedOutput: mergedOutput,
+    secondaryParsedOutputs,
     diagnostics,
   };
 }

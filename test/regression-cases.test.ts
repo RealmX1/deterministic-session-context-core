@@ -139,6 +139,12 @@ const REGRESSION_CASES: readonly RegressionCase[] = [
       );
       assert.equal(trace.rawLines[1]!.classification, "mapped");
       assert.equal(trace.rawLines[1]!.unrecognizedContentBlocks, 1);
+      assert.ok(
+        trace.canonicalItems.some(
+          (item) => item.kind === "assistant_message" && item.text.includes("正常文本保留"),
+        ),
+        "未知内容块同行的正常文本正文必须被完整保留",
+      );
     },
   },
 ];
@@ -323,6 +329,47 @@ test("PR-5 CLI --quality-facts-out：成功与业务失败均写出合法事实�
       2,
     );
     assert.equal(fs.existsSync(badArgFactsFile), false);
+    // 7. 路径冲突防护：禁止 --quality-facts-out 覆盖 --input、--out 或 --out-dir 内受控文件
+    const originalInputContent = fs.readFileSync(validFile, "utf8");
+    assert.equal(
+      runCli(["extract", "--input", validFile, "--quality-facts-out", validFile]),
+      2,
+    );
+    assert.equal(fs.readFileSync(validFile, "utf8"), originalInputContent);
+
+    const collideOut = path.join(tmpDir, "collide-out.json");
+    assert.equal(
+      runCli([
+        "extract",
+        "--input",
+        validFile,
+        "--out",
+        collideOut,
+        "--quality-facts-out",
+        collideOut,
+      ]),
+      2,
+    );
+    assert.equal(fs.existsSync(collideOut), false);
+
+    const manifestBeforeCollide = fs.readFileSync(path.join(bundleDir, "manifest.json"), "utf8");
+    assert.equal(
+      runCli([
+        "materialize-bundle",
+        "--input",
+        validFile,
+        "--out-dir",
+        bundleDir,
+        "--quality-facts-out",
+        path.join(bundleDir, "manifest.json"),
+      ]),
+      2,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(bundleDir, "manifest.json"), "utf8"),
+      manifestBeforeCollide,
+    );
+    verifyProgressiveContextBundle(bundleDir);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

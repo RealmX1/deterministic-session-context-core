@@ -493,7 +493,21 @@ export function parseClaudeTranscript(
     const ts = asTimestampIso(val.timestamp);
     const uuid = asString(val.uuid) ?? `line-${line.lineNumber}`;
 
+    const isKnownClaudeType =
+      type === "user" ||
+      type === "assistant" ||
+      type === "result" ||
+      CLAUDE_KNOWN_METADATA_RECORD_TYPES.has(type);
+
     if (val.isSidechain === true) {
+      if (!isKnownClaudeType) {
+        markRawLineUnrecognized(
+          rawRec,
+          type,
+          `带 sidechain 标记但未在 Claude 已知白名单中的记录类型 (${type})`,
+        );
+        continue;
+      }
       claimRawLineAsMetadata(rawRec, {
         disposition: "removed_noise_or_meta",
         reasonCode: "claude_sidechain_subagent",
@@ -514,6 +528,14 @@ export function parseClaudeTranscript(
     }
 
     if (val.isMeta === true) {
+      if (!isKnownClaudeType) {
+        markRawLineUnrecognized(
+          rawRec,
+          type,
+          `带 isMeta 标记但未在 Claude 已知白名单中的记录类型 (${type})`,
+        );
+        continue;
+      }
       claimRawLineAsMetadata(rawRec, {
         disposition: "removed_noise_or_meta",
         reasonCode: "claude_meta_record",
@@ -669,6 +691,8 @@ export function parseClaudeTranscript(
         continue;
       }
 
+      const draftCountBeforeAssistant = draftItems.length;
+      const pendingCountBeforeAssistant = pendingToolUses.size;
       const textParts: string[] = [];
       const deferredToolSteps: AdapterDraftToolStep[] = [];
       for (const block of content) {
@@ -765,6 +789,17 @@ export function parseClaudeTranscript(
       }
       for (const step of deferredToolSteps) {
         draftItems.push(step);
+      }
+      if (
+        draftItems.length === draftCountBeforeAssistant &&
+        pendingToolUses.size === pendingCountBeforeAssistant &&
+        rawRec.unrecognizedContentBlocks === 0
+      ) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "claude_empty_assistant_content",
+          detail: "Claude assistant 内容数组无文本/工具语义项（空数组或仅含已知非文本块）",
+        });
       }
       continue;
     }

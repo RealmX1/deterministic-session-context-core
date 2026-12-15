@@ -284,6 +284,23 @@ function validateFusionFacts(value: unknown, path: string): void {
   assertNonNegInt(obj.humanToolRejections, `${path}.humanToolRejections`);
 }
 
+function validateLevel2Progress(value: unknown, path: string): void {
+  const l2 = assertPlainObject(
+    value,
+    path,
+    new Set(["candidates", "verified", "omittedByBudget", "failed", "unchecked"]),
+    ["candidates", "verified", "omittedByBudget", "failed", "unchecked"],
+  );
+  const c = assertNonNegInt(l2.candidates, `${path}.candidates`);
+  const v = assertNonNegInt(l2.verified, `${path}.verified`);
+  const o = assertNonNegInt(l2.omittedByBudget, `${path}.omittedByBudget`);
+  const f = assertNonNegInt(l2.failed, `${path}.failed`);
+  const u = assertNonNegInt(l2.unchecked, `${path}.unchecked`);
+  if (v + o + f + u !== c) {
+    fail(path, `four-state sum (${v + o + f + u}) != candidates (${c})`);
+  }
+}
+
 function validateBundleFacts(value: unknown, path: string): void {
   const obj = assertPlainObject(
     value,
@@ -293,6 +310,7 @@ function validateBundleFacts(value: unknown, path: string): void {
       "maxTotalBytes",
       "allowUnresolvedConflicts",
       "level2",
+      "level2ByKind",
       "level2OmittedByKind",
       "bytesByPart",
       "trimming",
@@ -304,6 +322,7 @@ function validateBundleFacts(value: unknown, path: string): void {
       "maxTotalBytes",
       "allowUnresolvedConflicts",
       "level2",
+      "level2ByKind",
       "level2OmittedByKind",
       "bytesByPart",
       "trimming",
@@ -314,20 +333,42 @@ function validateBundleFacts(value: unknown, path: string): void {
   assertEnum(obj.stage, MAT_STAGE_SET, `${path}.stage`);
   assertNonNegInt(obj.maxTotalBytes, `${path}.maxTotalBytes`);
   assertBool(obj.allowUnresolvedConflicts, `${path}.allowUnresolvedConflicts`);
+  if ((obj.level2 === null) !== (obj.level2ByKind === null)) {
+    fail(path, "level2 and level2ByKind must be either both null or both populated");
+  }
   if (obj.level2 !== null) {
-    const l2 = assertPlainObject(
-      obj.level2,
-      `${path}.level2`,
-      new Set(["candidates", "verified", "omittedByBudget", "failed", "unchecked"]),
-      ["candidates", "verified", "omittedByBudget", "failed", "unchecked"],
-    );
-    const c = assertNonNegInt(l2.candidates, `${path}.level2.candidates`);
-    const v = assertNonNegInt(l2.verified, `${path}.level2.verified`);
-    const o = assertNonNegInt(l2.omittedByBudget, `${path}.level2.omittedByBudget`);
-    const f = assertNonNegInt(l2.failed, `${path}.level2.failed`);
-    const u = assertNonNegInt(l2.unchecked, `${path}.level2.unchecked`);
-    if (v + o + f + u !== c) {
-      fail(`${path}.level2`, `four-state sum (${v + o + f + u}) != candidates (${c})`);
+    validateLevel2Progress(obj.level2, `${path}.level2`);
+  }
+  if (obj.level2ByKind !== null) {
+    if (
+      typeof obj.level2ByKind !== "object" ||
+      obj.level2ByKind === null ||
+      Array.isArray(obj.level2ByKind)
+    ) {
+      fail(`${path}.level2ByKind`, "expected object or null");
+    }
+    const sums = { candidates: 0, verified: 0, omittedByBudget: 0, failed: 0, unchecked: 0 };
+    for (const [k, v] of Object.entries(obj.level2ByKind as Record<string, unknown>)) {
+      if (!L2_KIND_SET.has(k)) {
+        fail(`${path}.level2ByKind.${k}`, "key not in L2 kind whitelist");
+      }
+      validateLevel2Progress(v, `${path}.level2ByKind.${k}`);
+      const kv = v as Record<string, number>;
+      sums.candidates += kv.candidates!;
+      sums.verified += kv.verified!;
+      sums.omittedByBudget += kv.omittedByBudget!;
+      sums.failed += kv.failed!;
+      sums.unchecked += kv.unchecked!;
+    }
+    const total = obj.level2 as Record<string, number>;
+    if (
+      sums.candidates !== total.candidates ||
+      sums.verified !== total.verified ||
+      sums.omittedByBudget !== total.omittedByBudget ||
+      sums.failed !== total.failed ||
+      sums.unchecked !== total.unchecked
+    ) {
+      fail(`${path}.level2ByKind`, "sum across kinds does not equal total level2 progress");
     }
   }
   assertSparseCounts(obj.level2OmittedByKind, L2_KIND_SET, `${path}.level2OmittedByKind`);

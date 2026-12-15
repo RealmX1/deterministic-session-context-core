@@ -5,7 +5,10 @@
 import type { AntigravityFusionResult, CapabilityDenialCause } from "../adapters/antigravity-fusion.ts";
 import { parseRawJsonlLines } from "../adapters/shared-utils.ts";
 import { sha256CanonicalJsonDigest } from "../core/crypto-and-canonical-json.ts";
-import type { MaterializationObservation } from "../core/materialization-observation.ts";
+import type {
+  Level2ProgressByKind,
+  MaterializationObservation,
+} from "../core/materialization-observation.ts";
 import { REDACTION_POLICY_VERSION } from "../core/redaction-and-noise.ts";
 import {
   DSCC_PARSER_VERSION,
@@ -21,6 +24,7 @@ import {
   type SessionExtractionTrace,
   type SourceConflictRecord,
 } from "../core/schema.ts";
+import { computeTraceSemanticDigest } from "../core/timeline-and-projections.ts";
 import {
   QUALITY_FACTS_SCHEMA_VERSION,
   type AcquisitionFailureCode,
@@ -35,10 +39,16 @@ import {
 import { computeOptionsDigest, type ReplayOptions } from "./replay-identity.ts";
 import { assertQualityFacts } from "./validate-quality-facts.ts";
 
+export { computeTraceSemanticDigest };
+
 function incrementSparse<K extends string>(counts: SparseCounts<K>, key: K): void {
   counts[key] = (counts[key] ?? 0) + 1;
 }
 
+/**
+ * 统计单份 JSONL 输入的行级摄入事实。
+ * 尾部未以换行结束且解析失败的最后一行单列为 trailingPartialLine=true，不计入 malformed，不抬高失败率。
+ */
 export function analyzeJsonlLineIntakeFromText(text: string): LineIntakeFacts {
   const parsedLines = parseRawJsonlLines(text);
   let jsonObject = 0;
@@ -59,8 +69,10 @@ export function analyzeJsonlLineIntakeFromText(text: string): LineIntakeFacts {
     }
   }
 
-  const trailingPartialLine =
-    lastMalformed && (!text.endsWith("\n") || (jsonObject > 0 && malformed === 1));
+  const trailingPartialLine = lastMalformed && !text.endsWith("\n");
+  if (trailingPartialLine && malformed > 0) {
+    malformed -= 1;
+  }
 
   return {
     nonBlank: parsedLines.length,
@@ -94,8 +106,10 @@ export function summarizeLineIntakeFromRawLines(
     }
   }
 
-  const trailingPartialLine =
-    lastMalformed && (!rawTextEndsWithNewline || (jsonObject > 0 && malformed === 1));
+  const trailingPartialLine = lastMalformed && !rawTextEndsWithNewline;
+  if (trailingPartialLine && malformed > 0) {
+    malformed -= 1;
+  }
 
   return {
     nonBlank: rawLines.length,
@@ -106,48 +120,27 @@ export function summarizeLineIntakeFromRawLines(
   };
 }
 
-/**
- * 计算与墙钟、cwd、sourceFile、signalId 无关的 Trace 语义摘要。
- */
-export function computeTraceSemanticDigest(trace: SessionExtractionTrace): Digest {
-  return sha256CanonicalJsonDigest([
-    "trace-semantic/v1",
-    trace.metadata.harness,
-    trace.metadata.dialect,
-    trace.metadata.parserVersion,
-    trace.canonicalItems.map((item) => [
-      item.kind,
-      item.authorship,
-      item.contentDigest,
-      item.sourceSpan.startLine,
-      item.sourceSpan.endLine,
-    ]),
-    trace.rawLines.map((line) => [
-      line.lineNumber,
-      line.classification,
-      line.disposition,
-      line.reasonCode,
-      line.unrecognizedContentBlocks,
-    ]),
-    trace.condensed.level2Items.map((l2) => [
-      l2.itemId,
-      l2.kind,
-      l2.contentDigest,
-    ]),
-  ]);
-}
-
-export function summarizeTrace(trace: SessionExtractionTrace): TraceFacts {
+export function summarizeTrace(
+  trace: SessionExtractionTrace,
+  extraSourceRawLines?: readonly RawJsonlLineRecord[],
+): TraceFacts {
   const linesByClassification: SparseCounts<RawLineClassification> = {};
   const linesByDisposition: SparseCounts<RawRecordDisposition> = {};
   const linesByReasonCode: SparseCounts<DispositionReasonCode> = {};
   let unrecognizedContentBlocks = 0;
 
-  for (const line of trace.rawLines) {
-    incrementSparse(linesByClassification, line.classification);
-    incrementSparse(linesByDisposition, line.disposition);
-    incrementSparse(linesByReasonCode, line.reasonCode);
-    unrecognizedContentBlocks += line.unrecognizedContentBlocks;
+  const consumeRawLines = (rows: readonly RawJsonlLineRecord[]): void => {
+    for (const line of rows) {
+      incrementSparse(linesByClassification, line.classification);
+      incrementSparse(linesByDisposition, line.disposition);
+      incrementSparse(linesByReasonCode, line.reasonCode);
+      unrecognizedContentBlocks += line.unrecognizedContentBlocks;
+    }
+  };
+
+  consumeRawLines(trace.rawLines);
+  if (extraSourceRawLines && extraSourceRawLines.length > 0) {
+    consumeRawLines(extraSourceRawLines);
   }
 
   const itemsByKind: SparseCounts<CanonicalTimelineItem["kind"]> = {};
@@ -233,6 +226,15 @@ export function summarizeFusion(result: AntigravityFusionResult): FusionFacts {
   };
 }
 
+function cloneLevel2ByKind(src: Level2ProgressByKind | null): Level2ProgressByKind | null {
+  if (!src) return null;
+  const out: Level2ProgressByKind = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (v) out[k as Level2HeavyItem["kind"]] = { ...v };
+  }
+  return out;
+}
+
 export function withMaterialization(
   facts: QualityFacts,
   observation: MaterializationObservation,
@@ -241,6 +243,7 @@ export function withMaterialization(
   const normalizedBundle: BundleFacts = {
     ...bundleFacts,
     level2: bundleFacts.level2 ? { ...bundleFacts.level2 } : null,
+    level2ByKind: cloneLevel2ByKind(bundleFacts.level2ByKind),
     level2OmittedByKind: { ...bundleFacts.level2OmittedByKind },
     bytesByPart: bundleFacts.bytesByPart ? { ...bundleFacts.bytesByPart } : null,
     trimming: bundleFacts.trimming ? { ...bundleFacts.trimming } : null,
@@ -276,6 +279,7 @@ export function withMaterialization(
 export function createAcquisitionFailureFacts(
   code: AcquisitionFailureCode,
   options: ReplayOptions,
+  sourceMode: "single" | "antigravity_fusion" = "single",
 ): QualityFacts {
   const facts: QualityFacts = {
     factsSchemaVersion: QUALITY_FACTS_SCHEMA_VERSION,
@@ -285,9 +289,10 @@ export function createAcquisitionFailureFacts(
     outcome: { status: "failed", stage: "acquire", errorCode: code },
     sources: [],
     dialect: { state: "not_reached" },
-    fusion: { state: "not_reached" },
+    fusion: sourceMode === "single" ? { state: "not_applicable" } : { state: "not_reached" },
     trace: { state: "not_reached" },
-    bundle: { state: "not_reached" },
+    bundle:
+      options.materialization === null ? { state: "not_applicable" } : { state: "not_reached" },
     envelopeShape: { state: "not_collected" },
   };
   assertQualityFacts(facts);

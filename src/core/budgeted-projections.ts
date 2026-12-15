@@ -1,7 +1,8 @@
 /**
  * 预算感知投影渲染器（纯函数，零 node:* 依赖）：
  * 替换按前缀硬截断的旧裁剪逻辑，确保受保护人类信号（含末尾否决与无文字拒绝）
- * 在整包字节预算下优先保留，截短时保留首尾，无法容纳时明确拒绝而非静默丢失。
+ * 在整包字节预算下优先保留，截短时必须同时保留首部、显式截断标记与尾部，
+ * 避免极端截短把禁止指令反转为肯定指令；无法容纳时明确拒绝而非静默丢失。
  */
 
 import { DsccError } from "./errors.ts";
@@ -9,7 +10,6 @@ import {
   findLevel0EntryIndexForSignal,
   isProtectedLevel0Entry,
   isProtectedSignalReachableInLevel0,
-  isUserRejectedWithoutAnsweringSignal,
   selectProtectedIntentSignals,
 } from "./protected-intent-signals.ts";
 import { redactSecrets, utf8ByteLength } from "./redaction-and-noise.ts";
@@ -50,7 +50,8 @@ export function tailUtf8ByBytes(text: string, maxBytes: number): string {
 }
 
 /**
- * 保留首尾的 UTF-8 字节截断（默认 40% 首部 + 60% 尾部），防止长消息末尾的否决或约束被截丢。
+ * 保留首部、显式截断标记与尾部的 UTF-8 字节截断（默认 40% 首部 + 60% 尾部），
+ * 防止长消息开头禁止词或末尾否决被截丢；若预算连最小首尾+标记都容不下，绝不静默输出无标记片段。
  */
 export function truncateHeadTailUtf8ByBytes(
   text: string,
@@ -64,12 +65,23 @@ export function truncateHeadTailUtf8ByBytes(
     return "";
   }
   const markerBytes = utf8ByteLength(marker);
-  if (maxBytes <= markerBytes + 16) {
-    return tailUtf8ByBytes(text, maxBytes);
+  if (maxBytes < markerBytes + 24) {
+    const compactMarker = "…[TRUNCATED]…";
+    const compactBytes = utf8ByteLength(compactMarker);
+    if (maxBytes < compactBytes + 24) {
+      // 无法同时保留首部 + 截断标记 + 尾部时，至少保留带前缀标记的截断提示，绝不无标记只留尾部反转语义
+      const shortMarker = "…";
+      const availShort = Math.max(0, maxBytes - utf8ByteLength(shortMarker));
+      return `${shortMarker}${tailUtf8ByBytes(text, availShort)}`;
+    }
+    const avail = maxBytes - compactBytes;
+    const headBytes = Math.max(12, Math.floor(avail * 0.4));
+    const tailBytes = Math.max(12, avail - headBytes);
+    return `${truncateUtf8ByBytes(text, headBytes)}${compactMarker}${tailUtf8ByBytes(text, tailBytes)}`;
   }
   const avail = maxBytes - markerBytes;
-  const headBytes = Math.max(8, Math.floor(avail * 0.4));
-  const tailBytes = Math.max(8, avail - headBytes);
+  const headBytes = Math.max(12, Math.floor(avail * 0.4));
+  const tailBytes = Math.max(12, avail - headBytes);
   const head = truncateUtf8ByBytes(text, headBytes);
   const tail = tailUtf8ByBytes(text, tailBytes);
   return `${head}${marker}${tail}`;
@@ -118,7 +130,6 @@ function recomputeIntentProjection(
       !s.isPureAcknowledgement &&
       !s.isRecommendedForRemovalByDefault,
   );
-  // 预算收紧时优先保留最新的高置信指令，确保末尾否决不从摘要中消失
   const directiveSlice =
     highConfHuman.length > maxDirectives
       ? highConfHuman.slice(highConfHuman.length - maxDirectives)
@@ -141,7 +152,7 @@ function recomputeIntentProjection(
         (channelCounts.plan_rejection_followup_instruction ?? 0),
       toolRejectionCount: channelCounts.tool_use_rejection ?? 0,
       topHumanDirectives: directiveSlice.map((s) =>
-        truncateHeadTailUtf8ByBytes(s.text, directiveCap, "...[TRUNCATED]..."),
+        truncateHeadTailUtf8ByBytes(s.text, Math.max(80, directiveCap), "…[TRUNCATED]…"),
       ),
     },
   };
@@ -200,7 +211,7 @@ export function fitStrictIntentWithinBudget(
     }
   }
 
-  // 2. 若无受保护信号，直接输出合法的空信号裁剪投影
+  // 2. 若无受保护信号，输出合法的空信号裁剪投影（严守 maxBytes 上限）
   if (protectedSignals.length === 0) {
     const emptyProj = recomputeIntentProjection(intent, [], baseGaps, 80, 0);
     for (const compact of [false, true]) {
@@ -233,14 +244,21 @@ export function fitStrictIntentWithinBudget(
           },
         }) + "\n",
       ).text;
-    return {
-      json: minimalEmpty,
-      truncatedSignalIds: [],
-      droppedSignalIds,
-    };
+    if (utf8ByteLength(minimalEmpty) <= maxBytes) {
+      return {
+        json: minimalEmpty,
+        truncatedSignalIds: [],
+        droppedSignalIds,
+      };
+    }
+    throw new DsccError(
+      "E_NO_MATERIALIZED_L2",
+      `意图预算 ${maxBytes} bytes 过小，不足以容纳最小合法 01-intent-evidence.json（至少需要 ${utf8ByteLength(minimalEmpty)} bytes）`,
+      { details: { intentMaxBytes: maxBytes, minimumBytes: utf8ByteLength(minimalEmpty) } },
+    );
   }
 
-  // 3. 保留全部受保护信号，逐级用首尾截短压缩正文（先保留 pretty，再切换 compact JSON）
+  // 3. 保留全部受保护信号，逐级用首尾截短压缩正文（最低下限 80 字节，确保首部禁止词 + 截断标记 + 尾部否决三者同时保留）
   const caps: Array<{ textCap: number; aggressiveCtx: boolean; maxDirectives: number; compact: boolean }> = [
     { textCap: 4096, aggressiveCtx: false, maxDirectives: 8, compact: false },
     { textCap: 2048, aggressiveCtx: false, maxDirectives: 8, compact: false },
@@ -250,8 +268,7 @@ export function fitStrictIntentWithinBudget(
     { textCap: 512, aggressiveCtx: true, maxDirectives: 4, compact: true },
     { textCap: 256, aggressiveCtx: true, maxDirectives: 3, compact: true },
     { textCap: 128, aggressiveCtx: true, maxDirectives: 2, compact: true },
-    { textCap: 64, aggressiveCtx: true, maxDirectives: 1, compact: true },
-    { textCap: 32, aggressiveCtx: true, maxDirectives: 0, compact: true },
+    { textCap: 80, aggressiveCtx: true, maxDirectives: 0, compact: true },
   ];
 
   for (const step of caps) {
@@ -259,7 +276,7 @@ export function fitStrictIntentWithinBudget(
     const nextSignals: StrictIntentEvidenceSignal[] = protectedSignals.map((sig) => {
       const nextText =
         utf8ByteLength(sig.text) > step.textCap
-          ? truncateHeadTailUtf8ByBytes(sig.text, step.textCap, "...[TRUNCATED]...")
+          ? truncateHeadTailUtf8ByBytes(sig.text, step.textCap, "…[TRUNCATED]…")
           : sig.text;
       if (nextText !== sig.text) {
         truncatedIds.push(sig.signalId);
@@ -291,10 +308,10 @@ export function fitStrictIntentWithinBudget(
     }
   }
 
-  // 4. 全部受保护信号即使极限首尾截短仍放不下 → 拒绝静默丢失，抛出 E_PROTECTED_EVENT_LOST
+  // 4. 全部受保护信号在最低安全首尾保留配额下仍放不下 → 抛出 E_PROTECTED_EVENT_LOST
   throw new DsccError(
     "E_PROTECTED_EVENT_LOST",
-    `意图预算 ${maxBytes} bytes 无法容纳全部 ${protectedSignals.length} 条受保护人类信号，拒绝静默丢弃（请提高 maxTotalBytes）`,
+    `意图预算 ${maxBytes} bytes 无法在保留首尾语义的前提下容纳全部 ${protectedSignals.length} 条受保护人类信号（请提高 maxTotalBytes）`,
     {
       details: {
         intentMaxBytes: maxBytes,
@@ -311,14 +328,18 @@ function renderBudgetedLevel0EntryBody(entry: Level0Entry, maxEntryBytes: number
   }
   const firstNewline = full.indexOf("\n");
   if (firstNewline < 0) {
-    return truncateHeadTailUtf8ByBytes(full, maxEntryBytes, "...[TRUNCATED]...");
+    return truncateHeadTailUtf8ByBytes(full, maxEntryBytes, "…[TRUNCATED]…");
   }
   const heading = full.slice(0, firstNewline);
   const body = full.slice(firstNewline + 1).trim();
-  const headingBytes = utf8ByteLength(heading) + 2;
-  const bodyBudget = maxEntryBytes - headingBytes;
-  if (bodyBudget <= 24) {
-    return truncateHeadTailUtf8ByBytes(full, maxEntryBytes, "...[TRUNCATED]...");
+  const headingBytes = utf8ByteLength(heading);
+  if (headingBytes > maxEntryBytes) {
+    return truncateHeadTailUtf8ByBytes(full, maxEntryBytes, "…[TRUNCATED]…");
+  }
+  const bodyBudget = maxEntryBytes - (headingBytes + 2);
+  if (bodyBudget <= 32) {
+    // 足以完整容纳整行标题（如无文字结构化拒绝标题承载全部语义与行号）时，保留完整标题而非腰斩
+    return heading;
   }
   const truncatedBody = truncateHeadTailUtf8ByBytes(body, bodyBudget);
   return `${heading}\n\n${truncatedBody}`;
@@ -378,10 +399,12 @@ export function renderCondensedMarkdownWithinBudget(
     }
   }
 
+  // O(N) 预计算每条字节数，避免裁剪循环中重复全量拼接与 UTF-8 编码（消除 O(N^2) 停顿）
   const renderedEntries = entries.map((e) => redactSecrets(renderLevel0EntryMarkdown(e)).text);
+  const entryByteLengths = renderedEntries.map((s) => utf8ByteLength(s));
+  const fullBodyBytes = entryByteLengths.reduce((acc, n) => acc + n, 0);
   const keptFlags = new Array<boolean>(entries.length).fill(true);
 
-  // 裁剪优先级：1. 较旧 assistant_message → 2. 较旧 activity_group → 3. 较旧非受保护条目 → 4. 较旧受保护条目（最新受保护条目最后才动）
   const dropOrder: number[] = [];
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i]!;
@@ -435,19 +458,30 @@ export function renderCondensedMarkdownWithinBudget(
     return out.join("\n\n").trim() + "\n";
   };
 
+  // O(1) 增量估算剩余字节（每条含 "\n\n" 2 字节分隔；保守预留 96 字节给省略标记）
+  const headerBytes = utf8ByteLength(fullHeader);
+  let estBytes = headerBytes + fullBodyBytes + entries.length * 2 + 1;
   let entriesTrimmed = 0;
-  let candidate = assemble(fullHeader, renderedEntries);
+  let dropCursor = 0;
 
-  for (const idx of dropOrder) {
-    if (utf8ByteLength(candidate) <= maxBytes) {
-      break;
-    }
+  while (dropCursor < dropOrder.length && estBytes + 96 > maxBytes) {
+    const idx = dropOrder[dropCursor]!;
+    dropCursor += 1;
+    keptFlags[idx] = false;
+    entriesTrimmed += 1;
+    estBytes -= entryByteLengths[idx]! + 2;
+  }
+
+  let candidate = assemble(fullHeader, renderedEntries);
+  // 若多段省略标记使实际字节略超预算，继续顺序丢弃少数条目
+  while (dropCursor < dropOrder.length && utf8ByteLength(candidate) > maxBytes) {
+    const idx = dropOrder[dropCursor]!;
+    dropCursor += 1;
     keptFlags[idx] = false;
     entriesTrimmed += 1;
     candidate = assemble(fullHeader, renderedEntries);
   }
 
-  // 若删完其他条目仍超预算（典型场景：单条超长人类消息带末尾否决），对剩余条目做首尾截短并压缩头部
   let workingHeader = fullHeader;
   const workingBlocks = [...renderedEntries];
   if (utf8ByteLength(candidate) > maxBytes) {
@@ -455,7 +489,11 @@ export function renderCondensedMarkdownWithinBudget(
     candidate = assemble(workingHeader, workingBlocks);
   }
 
-  if (utf8ByteLength(candidate) > maxBytes && latestProtectedEntryIdx >= 0 && keptFlags[latestProtectedEntryIdx]) {
+  if (
+    utf8ByteLength(candidate) > maxBytes &&
+    latestProtectedEntryIdx >= 0 &&
+    keptFlags[latestProtectedEntryIdx]
+  ) {
     const latestEntry = entries[latestProtectedEntryIdx]!;
     const overheadWithoutLatest = utf8ByteLength(
       assemble(
@@ -464,7 +502,7 @@ export function renderCondensedMarkdownWithinBudget(
       ),
     );
     const availForLatest = maxBytes - overheadWithoutLatest;
-    if (availForLatest >= 48) {
+    if (availForLatest >= 64) {
       workingBlocks[latestProtectedEntryIdx] = renderBudgetedLevel0EntryBody(
         latestEntry,
         availForLatest,
@@ -473,35 +511,37 @@ export function renderCondensedMarkdownWithinBudget(
     }
   }
 
-  // 若仍略超（例如无受保护条目或头部本身超配额），按最后兜底截断（并诚实标记 latestProtectedRetained）
   if (utf8ByteLength(candidate) > maxBytes) {
     if (latestProtectedEntryIdx >= 0 && keptFlags[latestProtectedEntryIdx]) {
       const latestEntry = entries[latestProtectedEntryIdx]!;
       const minimalPrefix = `# Level 0 (Budget Clamped)\n\n`;
       const avail = maxBytes - utf8ByteLength(minimalPrefix) - 1;
-      if (avail >= 32) {
+      if (avail >= 64) {
         candidate = `${minimalPrefix}${renderBudgetedLevel0EntryBody(latestEntry, avail)}\n`;
       }
-    } else {
-      candidate = truncateUtf8ByBytes(candidate, Math.max(0, maxBytes - 1)) + "\n";
     }
   }
 
+  // 硬保证：公开预算函数绝不返回超过调用方 maxBytes 的内容
+  if (utf8ByteLength(candidate) > maxBytes) {
+    candidate = maxBytes <= 1 ? "" : `${truncateUtf8ByBytes(candidate, maxBytes - 1)}\n`;
+  }
+
   const finalBytes = utf8ByteLength(candidate);
+  const keptBodyBytes = workingBlocks.reduce(
+    (acc, blk, idx) => (keptFlags[idx] ? acc + utf8ByteLength(blk) : acc),
+    0,
+  );
   const fits = finalBytes <= maxBytes;
   const latestProtectedRetained =
     latestProtectedSignal === null
       ? fits
-      : fits &&
-        (isProtectedSignalReachableInLevel0(latestProtectedSignal, candidate) ||
-          (isUserRejectedWithoutAnsweringSignal(latestProtectedSignal) &&
-            candidate.includes(`L${latestProtectedSignal.startLine}`) &&
-            candidate.includes("user_rejected_without_answering")));
+      : fits && isProtectedSignalReachableInLevel0(latestProtectedSignal, candidate);
 
   return {
     markdown: candidate,
     entriesTrimmed,
-    bytesTrimmed: Math.max(0, fullBytes - finalBytes),
+    bytesTrimmed: Math.max(0, fullBodyBytes - keptBodyBytes),
     latestProtectedRetained,
   };
 }

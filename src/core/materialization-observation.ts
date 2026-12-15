@@ -48,12 +48,17 @@ export type MaterializationStage =
   | "publish"
   | "published";
 
+export type Level2ProgressByKind = Partial<
+  Record<Level2HeavyItem["kind"], Level2VerificationProgress>
+>;
+
 export interface MaterializationObservation {
   stage: MaterializationStage;
   errorCode: DsccErrorCode | "unexpected_error" | null;
   maxTotalBytes: number;
   allowUnresolvedConflicts: boolean;
   level2: Level2VerificationProgress | null;
+  level2ByKind: Level2ProgressByKind | null;
   level2OmittedByKind: SparseKindCounts;
   bytesByPart: {
     level0: number;

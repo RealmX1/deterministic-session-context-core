@@ -488,6 +488,72 @@ function validateHarnessFlag(raw: string | undefined): {
   };
 }
 
+function resolveCanonicalPathForCollisionCheck(targetPath: string, depth = 0): string {
+  const abs = path.resolve(targetPath);
+  if (depth > 16) {
+    return abs;
+  }
+
+  // 先检查是否为已存在的路径或悬空符号链接（existsSync 对悬空软链返回 false）
+  try {
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink()) {
+      const linkTarget = fs.readlinkSync(abs);
+      const nextTarget = path.resolve(path.dirname(abs), linkTarget);
+      return resolveCanonicalPathForCollisionCheck(nextTarget, depth + 1);
+    }
+    return fs.realpathSync(abs);
+  } catch {
+    // 路径本身尚不存在：沿祖先目录向上找到最近已存在的祖先展开软链（例如 macOS /tmp -> /private/tmp）
+  }
+
+  const trailingSegments: string[] = [];
+  let cursor = abs;
+  while (true) {
+    const parent = path.dirname(cursor);
+    trailingSegments.push(path.basename(cursor));
+    if (parent === cursor) {
+      return abs;
+    }
+    cursor = parent;
+    try {
+      const realAncestor = fs.realpathSync(cursor);
+      trailingSegments.reverse();
+      return path.join(realAncestor, ...trailingSegments);
+    } catch {
+      // 继续向上寻找已存在的祖先目录
+    }
+  }
+}
+
+function checkQualityFactsOutCollision(
+  qualityFactsOut: string | undefined,
+  guard: { inputPath: string; outPath?: string; bundleOutDir?: string },
+): string | null {
+  if (!qualityFactsOut) {
+    return null;
+  }
+  const factsCanon = resolveCanonicalPathForCollisionCheck(qualityFactsOut);
+  const inputCanon = resolveCanonicalPathForCollisionCheck(guard.inputPath);
+  if (factsCanon === inputCanon) {
+    return "错误：--quality-facts-out 不得指向与 --input 相同的文件（防止覆盖原始转录）";
+  }
+  if (guard.outPath) {
+    const outCanon = resolveCanonicalPathForCollisionCheck(guard.outPath);
+    if (factsCanon === outCanon) {
+      return "错误：--quality-facts-out 不得与 --out 指向同一文件（防止事实与正文相互覆盖）";
+    }
+  }
+  if (guard.bundleOutDir) {
+    const dirCanon = resolveCanonicalPathForCollisionCheck(guard.bundleOutDir);
+    const dirPrefix = dirCanon.endsWith(path.sep) ? dirCanon : dirCanon + path.sep;
+    if (factsCanon === dirCanon || factsCanon.startsWith(dirPrefix)) {
+      return "错误：--quality-facts-out 不得位于 --out-dir 分层包目录之内（防止覆盖已验证的包产物）";
+    }
+  }
+  return null;
+}
+
 function writeQualityFactsBestEffort(outPath: string | undefined, facts: QualityFacts): void {
   if (!outPath) {
     return;
@@ -525,7 +591,11 @@ function readSingleTranscriptInput(
     buf = fs.readFileSync(inputPath);
   } catch (err) {
     if (qualityFactsOut) {
-      const acqFacts = createAcquisitionFailureFacts(classifyFsReadError(err), replayOptions);
+      const acqFacts = createAcquisitionFailureFacts(
+        classifyFsReadError(err),
+        replayOptions,
+        "single",
+      );
       writeQualityFactsBestEffort(qualityFactsOut, acqFacts);
     }
     throw err;
@@ -617,6 +687,14 @@ export function runCli(argv: readonly string[]): number {
       }
 
       const qualityFactsOut = flags["quality-facts-out"];
+      const collisionErr = checkQualityFactsOutCollision(qualityFactsOut, {
+        inputPath,
+        outPath: flags.out,
+      });
+      if (collisionErr) {
+        process.stderr.write(`${collisionErr}\n`);
+        return 2;
+      }
       const options: ProjectionOptions = {
         keepSubstantiveMidTurnInLevel0: keepSub.value,
         hideProgrammaticInjectionsInCondensed: hideProg.value,
@@ -739,6 +817,14 @@ export function runCli(argv: readonly string[]): number {
       }
 
       const qualityFactsOut = flags["quality-facts-out"];
+      const collisionErr = checkQualityFactsOutCollision(qualityFactsOut, {
+        inputPath,
+        bundleOutDir: outDir,
+      });
+      if (collisionErr) {
+        process.stderr.write(`${collisionErr}\n`);
+        return 2;
+      }
       const effectiveMaxTotalBytes = maxTotalBytes ?? DEFAULT_BUNDLE_MAX_TOTAL_BYTES;
       const options: ProjectionOptions = {
         keepSubstantiveMidTurnInLevel0: keepSub.value,

@@ -1,6 +1,7 @@
 /**
  * 质量指标口径与归约器（纯函数，零 node:* 依赖）。
- * 严格遵循：零分母为 null（显示 N/A）、五家 harness 不合并平均、样本 < 20 标记仅计计数。
+ * 严格遵循：零分母为 null（显示 N/A）、尾部半截行不抬高失败率、
+ * 五家 harness 不合并平均、样本 < 20 标记仅计计数、按 kind 的 L2 兑现率只从已物化事实计算。
  */
 
 import type { HarnessKind, Level2HeavyItem } from "../core/schema.ts";
@@ -22,7 +23,7 @@ export function makeRatioMetric(numerator: number, denominator: number): RatioMe
 }
 
 export interface SingleSessionLineRates {
-  /** 解析失败率：(malformed + nonObjectJson) / nonBlank */
+  /** 解析失败率：(malformed + nonObjectJson) / (nonBlank - trailingPartialLines) */
   parseFailureRate: RatioMetric;
   /** 全输入映射率：mapped / nonBlank */
   overallMappingRate: RatioMetric;
@@ -34,13 +35,16 @@ export interface SingleSessionLineRates {
 
 export function computeSingleSessionLineRates(facts: QualityFacts): SingleSessionLineRates {
   let nonBlank = 0;
+  let completedNonBlank = 0;
   let jsonObject = 0;
   let nonObjectJson = 0;
   let malformed = 0;
 
   for (const src of facts.sources) {
     if (src.lines.state === "collected") {
+      const partialCount = src.lines.value.trailingPartialLine ? 1 : 0;
       nonBlank += src.lines.value.nonBlank;
+      completedNonBlank += Math.max(0, src.lines.value.nonBlank - partialCount);
       jsonObject += src.lines.value.jsonObject;
       nonObjectJson += src.lines.value.nonObjectJson;
       malformed += src.lines.value.malformed;
@@ -55,11 +59,20 @@ export function computeSingleSessionLineRates(facts: QualityFacts): SingleSessio
       : 0;
 
   return {
-    parseFailureRate: makeRatioMetric(malformed + nonObjectJson, nonBlank),
+    parseFailureRate: makeRatioMetric(malformed + nonObjectJson, completedNonBlank),
     overallMappingRate: makeRatioMetric(mapped, nonBlank),
     conditionalMappingRate: makeRatioMetric(mapped, jsonObject),
     unclassifiedLineRate: makeRatioMetric(unclassified, nonBlank),
   };
+}
+
+export interface Level2KindRealizationSummary {
+  candidates: number;
+  verified: number;
+  omittedByBudget: number;
+  failed: number;
+  unchecked: number;
+  realizationRate: RatioMetric;
 }
 
 export interface HarnessQualityMetricsSummary {
@@ -80,15 +93,8 @@ export interface HarnessQualityMetricsSummary {
   fallbackSourceEvidenceOnlySessions: number;
   protectedSignalTruncationRate: RatioMetric;
   protectedSignalLostCount: number;
-  level2RealizationByKind: Partial<
-    Record<
-      Level2HeavyItem["kind"],
-      {
-        candidates: number;
-        omittedByBudget: number;
-      }
-    >
-  >;
+  /** 仅从执行过物化（bundle.state === "collected" 且含 level2ByKind）的事实归约，绝不混入纯提取样本。 */
+  level2RealizationByKind: Partial<Record<Level2HeavyItem["kind"], Level2KindRealizationSummary>>;
   level2VerificationTotals: {
     candidates: number;
     verified: number;
@@ -118,6 +124,7 @@ export function aggregateMetricsByHarness(
     let completedCount = 0;
     let failedCount = 0;
     let nonBlank = 0;
+    let completedNonBlank = 0;
     let jsonObject = 0;
     let parseFailures = 0;
     let trailingPartialLineSessions = 0;
@@ -132,7 +139,12 @@ export function aggregateMetricsByHarness(
     let protectedTruncated = 0;
     let protectedLost = 0;
 
-    const l2ByKind: HarnessQualityMetricsSummary["level2RealizationByKind"] = {};
+    const l2ByKindAcc: Partial<
+      Record<
+        Level2HeavyItem["kind"],
+        { candidates: number; verified: number; omittedByBudget: number; failed: number; unchecked: number }
+      >
+    > = {};
     const l2Totals = { candidates: 0, verified: 0, omittedByBudget: 0, failed: 0, unchecked: 0 };
 
     for (const f of list) {
@@ -142,7 +154,9 @@ export function aggregateMetricsByHarness(
       let hasTrailingPartial = false;
       for (const s of f.sources) {
         if (s.lines.state === "collected") {
+          const partialCount = s.lines.value.trailingPartialLine ? 1 : 0;
           nonBlank += s.lines.value.nonBlank;
+          completedNonBlank += Math.max(0, s.lines.value.nonBlank - partialCount);
           jsonObject += s.lines.value.jsonObject;
           parseFailures += s.lines.value.malformed + s.lines.value.nonObjectJson;
           if (s.lines.value.trailingPartialLine) hasTrailingPartial = true;
@@ -168,12 +182,6 @@ export function aggregateMetricsByHarness(
         if (l2Kinds.length === 1 && l2Kinds[0]![0] === "source_evidence") {
           fallbackSourceEvidenceOnlySessions += 1;
         }
-        for (const [kind, count] of l2Kinds) {
-          const k = kind as Level2HeavyItem["kind"];
-          const cur = l2ByKind[k] ?? { candidates: 0, omittedByBudget: 0 };
-          cur.candidates += count ?? 0;
-          l2ByKind[k] = cur;
-        }
       }
 
       if (f.bundle.state === "collected") {
@@ -185,11 +193,24 @@ export function aggregateMetricsByHarness(
           l2Totals.failed += b.level2.failed;
           l2Totals.unchecked += b.level2.unchecked;
         }
-        for (const [kind, count] of Object.entries(b.level2OmittedByKind)) {
-          const k = kind as Level2HeavyItem["kind"];
-          const cur = l2ByKind[k] ?? { candidates: 0, omittedByBudget: 0 };
-          cur.omittedByBudget += count ?? 0;
-          l2ByKind[k] = cur;
+        if (b.level2ByKind) {
+          for (const [kind, prog] of Object.entries(b.level2ByKind)) {
+            if (!prog) continue;
+            const k = kind as Level2HeavyItem["kind"];
+            const cur = l2ByKindAcc[k] ?? {
+              candidates: 0,
+              verified: 0,
+              omittedByBudget: 0,
+              failed: 0,
+              unchecked: 0,
+            };
+            cur.candidates += prog.candidates;
+            cur.verified += prog.verified;
+            cur.omittedByBudget += prog.omittedByBudget;
+            cur.failed += prog.failed;
+            cur.unchecked += prog.unchecked;
+            l2ByKindAcc[k] = cur;
+          }
         }
         if (b.protectedSignals) {
           protectedExpected += b.protectedSignals.expected;
@@ -199,13 +220,22 @@ export function aggregateMetricsByHarness(
       }
     }
 
+    const level2RealizationByKind: HarnessQualityMetricsSummary["level2RealizationByKind"] = {};
+    for (const [kind, acc] of Object.entries(l2ByKindAcc)) {
+      if (!acc) continue;
+      level2RealizationByKind[kind as Level2HeavyItem["kind"]] = {
+        ...acc,
+        realizationRate: makeRatioMetric(acc.verified, acc.candidates),
+      };
+    }
+
     out[harness] = {
       harness,
       sampleCount: list.length,
       smallSampleCountsOnly: list.length < 20,
       completedCount,
       failedCount,
-      parseFailureRate: makeRatioMetric(parseFailures, nonBlank),
+      parseFailureRate: makeRatioMetric(parseFailures, completedNonBlank),
       trailingPartialLineSessions,
       unclassifiedLineRate: makeRatioMetric(unclassified, nonBlank),
       unrecognizedContentBlocks,
@@ -216,7 +246,7 @@ export function aggregateMetricsByHarness(
       fallbackSourceEvidenceOnlySessions,
       protectedSignalTruncationRate: makeRatioMetric(protectedTruncated, protectedExpected),
       protectedSignalLostCount: protectedLost,
-      level2RealizationByKind: l2ByKind,
+      level2RealizationByKind,
       level2VerificationTotals: l2Totals,
     };
   }

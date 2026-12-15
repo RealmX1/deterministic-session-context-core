@@ -23,6 +23,7 @@ import {
 import { DsccError, isDsccError } from "../core/errors.ts";
 import type {
   BudgetTrimmingCounts,
+  Level2ProgressByKind,
   Level2VerificationProgress,
   ManifestProtectedSignals,
   MaterializationObservation,
@@ -46,6 +47,7 @@ import type {
   TranscriptDialect,
 } from "../core/schema.ts";
 import {
+  computeTraceSemanticDigest,
   renderActivityGroupLevel1Markdown,
   truncateUtf8ByBytes,
   type OmittedLevel2ItemRange,
@@ -201,6 +203,7 @@ function renderTrimmedGroupSummary(
 }
 
 function computeBundleSemanticDigest(input: {
+  traceSemanticDigest: Digest;
   harness: HarnessKind;
   dialect: TranscriptDialect;
   parserVersion: string;
@@ -212,13 +215,20 @@ function computeBundleSemanticDigest(input: {
 }): Digest {
   return sha256CanonicalJsonDigest([
     "bundle-semantic/v1",
+    input.traceSemanticDigest,
     input.harness,
     input.dialect,
     input.parserVersion,
     input.completeness,
     [...input.omittedItemIds].sort(),
     input.keptItemDigests,
-    input.trimming,
+    [
+      input.trimming.level0EntriesTrimmed,
+      input.trimming.intentSignalsTruncated,
+      input.trimming.intentSignalsDropped,
+      input.trimming.level1GroupsTrimmed,
+      input.trimming.level2BodiesTrimmed,
+    ],
     input.protectedSignals,
   ]);
 }
@@ -294,6 +304,7 @@ export function tryMaterializeProgressiveContextBundle(
 
   let stage: MaterializationStage = "precondition";
   let level2Progress: Level2VerificationProgress | null = null;
+  let level2ByKind: Level2ProgressByKind | null = null;
   let level2OmittedByKind: SparseKindCounts = {};
   let bytesByPart: MaterializationObservation["bytesByPart"] = null;
   const trimming: BudgetTrimmingCounts = {
@@ -307,12 +318,22 @@ export function tryMaterializeProgressiveContextBundle(
   let protectedReachability: ProtectedSignalReachability | null = null;
   let bundleSemanticDigest: Digest | null = null;
 
+  const cloneLevel2ByKind = (src: Level2ProgressByKind | null): Level2ProgressByKind | null => {
+    if (!src) return null;
+    const out: Level2ProgressByKind = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (v) out[k as Level2HeavyItem["kind"]] = { ...v };
+    }
+    return out;
+  };
+
   const makeObservation = (errorCode: MaterializationObservation["errorCode"]): MaterializationObservation => ({
     stage,
     errorCode,
     maxTotalBytes,
     allowUnresolvedConflicts,
     level2: level2Progress ? { ...level2Progress } : null,
+    level2ByKind: cloneLevel2ByKind(level2ByKind),
     level2OmittedByKind: { ...level2OmittedByKind },
     bytesByPart: bytesByPart ? { ...bytesByPart } : null,
     trimming: stage === "precondition" ? null : { ...trimming },
@@ -409,8 +430,10 @@ export function tryMaterializeProgressiveContextBundle(
     let condensedBytes = utf8ByteLength(condensedContent);
 
     const intentRel = "01-intent-evidence.json";
-    let intentJson = redactSecrets(JSON.stringify(trace.strictIntent, null, 2) + "\n").text;
+    const initialIntentJson = redactSecrets(JSON.stringify(trace.strictIntent, null, 2) + "\n").text;
+    let intentJson = initialIntentJson;
     let intentBytes = utf8ByteLength(intentJson);
+    let intentWasTrimmed = false;
 
     interface PreparedL2Entry {
       item: Level2HeavyItem;
@@ -431,6 +454,28 @@ export function tryMaterializeProgressiveContextBundle(
       };
     });
 
+    const buildInitialLevel2ByKind = (omitted: ReadonlySet<string>): Level2ProgressByKind => {
+      const map: Level2ProgressByKind = {};
+      for (const entry of redactedL2Contents) {
+        const k = entry.item.kind;
+        const cur = map[k] ?? {
+          candidates: 0,
+          verified: 0,
+          omittedByBudget: 0,
+          failed: 0,
+          unchecked: 0,
+        };
+        cur.candidates += 1;
+        if (omitted.has(entry.item.itemId)) {
+          cur.omittedByBudget += 1;
+        } else {
+          cur.unchecked += 1;
+        }
+        map[k] = cur;
+      }
+      return map;
+    };
+
     level2Progress = {
       candidates: redactedL2Contents.length,
       verified: 0,
@@ -438,6 +483,7 @@ export function tryMaterializeProgressiveContextBundle(
       failed: 0,
       unchecked: redactedL2Contents.length,
     };
+    level2ByKind = buildInitialLevel2ByKind(new Set());
 
     const groupIndex: BundleGroupManifestEntry[] = trace.condensed.activityGroups.map((group) => ({
       groupId: group.groupId,
@@ -454,6 +500,8 @@ export function tryMaterializeProgressiveContextBundle(
 
     const hasAnyBudgetTrimming = (omittedCount: number): boolean =>
       omittedCount > 0 ||
+      intentWasTrimmed ||
+      redactedL2Contents.some((e) => e.truncated) ||
       trimming.level0EntriesTrimmed > 0 ||
       trimming.level0BytesTrimmed > 0 ||
       trimming.intentSignalsTruncated > 0 ||
@@ -760,6 +808,7 @@ export function tryMaterializeProgressiveContextBundle(
           failed: 0,
           unchecked: redactedL2Contents.length - omittedSet.size,
         };
+        level2ByKind = buildInitialLevel2ByKind(omittedSet);
 
         renderedGroupMarkdowns = new Map();
         let finalGroupsBytes = 0;
@@ -959,6 +1008,7 @@ export function tryMaterializeProgressiveContextBundle(
 
           intentJson = fittedIntentJson;
           intentBytes = utf8ByteLength(intentJson);
+          intentWasTrimmed = intentJson !== initialIntentJson;
           truncatedProtectedSignalIds = [...fittedTruncatedIds];
           trimming.intentSignalsTruncated = fittedTruncatedIds.length;
           trimming.intentSignalsDropped = fittedDroppedIds.length;
@@ -1039,6 +1089,7 @@ export function tryMaterializeProgressiveContextBundle(
         };
 
         bundleSemanticDigest = computeBundleSemanticDigest({
+          traceSemanticDigest: computeTraceSemanticDigest(trace),
           harness: trace.metadata.harness,
           dialect: trace.metadata.dialect,
           parserVersion: trace.metadata.parserVersion,
@@ -1101,6 +1152,9 @@ export function tryMaterializeProgressiveContextBundle(
       });
       if (verifyOutcome.level2) {
         level2Progress = verifyOutcome.level2;
+      }
+      if (verifyOutcome.level2ByKind) {
+        level2ByKind = verifyOutcome.level2ByKind;
       }
       if (!verifyOutcome.ok) {
         throw verifyOutcome.error;

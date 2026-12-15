@@ -352,6 +352,18 @@ function buildActivityGroupSummaryLine(group: ActivityGroup): string {
   return parts.join(" · ");
 }
 
+function truncatePlanTextHeadTail(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) {
+    return text;
+  }
+  const marker = "\n...[TRUNCATED]...\n";
+  const avail = Math.max(40, maxChars - marker.length);
+  const headChars = Math.floor(avail * 0.4);
+  const tailChars = avail - headChars;
+  return `${chars.slice(0, headChars).join("")}${marker}${chars.slice(chars.length - tailChars).join("")}`;
+}
+
 export function renderCondensedHeaderMarkdown(
   harness: HarnessKind,
   sessionId: string | null,
@@ -462,10 +474,16 @@ export function renderLevel0EntryMarkdown(entry: Level0Entry): string {
       lines.push(item.followupInstructionText);
     } else if (item.planText) {
       const excerpt =
-        item.planText.length > 2400 ? `${item.planText.slice(0, 2400)}\n...(已截断)` : item.planText;
+        item.stage === "rejected"
+          ? truncatePlanTextHeadTail(item.planText, 2400)
+          : item.planText.length > 2400
+            ? `${item.planText.slice(0, 2400)}\n...(已截断)`
+            : item.planText;
       lines.push(excerpt);
     } else if (item.approvalEvidence) {
       lines.push(item.approvalEvidence);
+    } else if (item.stage === "rejected") {
+      lines.push("User rejected plan");
     }
     return lines.join("\n");
   }
@@ -743,7 +761,10 @@ export function projectStrictIntentEvidence(
           ),
         );
       } else if (item.stage === "rejected") {
-        const text = (item.planText ?? item.approvalEvidence ?? "User rejected plan").slice(0, 4000);
+        const text = truncatePlanTextHeadTail(
+          item.planText ?? item.approvalEvidence ?? "User rejected plan",
+          4000,
+        );
         signals.push(
           makeStrictSignal(
             metadata.harness,
@@ -1031,8 +1052,6 @@ function updateRawLineDisposition(
   }
   if (isSemanticItem) {
     rawRec.classification = "mapped";
-  } else if (rawRec.classification === "unclassified") {
-    rawRec.classification = "known_metadata";
   }
   if (DISPOSITION_PRIORITY[disposition] >= DISPOSITION_PRIORITY[rawRec.disposition]) {
     rawRec.disposition = disposition;
@@ -1043,6 +1062,31 @@ function updateRawLineDisposition(
     rawRec.dispositionReason = reason;
     rawRec.dispositionDetail = detail;
   }
+}
+
+/** 计算与墙钟、cwd、sourceFile、signalId 无关的 Trace 语义摘要（供 core / bundle / quality 共享）。 */
+export function computeTraceSemanticDigest(trace: SessionExtractionTrace): Digest {
+  return sha256CanonicalJsonDigest([
+    "trace-semantic/v1",
+    trace.metadata.harness,
+    trace.metadata.dialect,
+    trace.metadata.parserVersion,
+    trace.canonicalItems.map((item) => [
+      item.kind,
+      item.authorship,
+      item.contentDigest,
+      item.sourceSpan.startLine,
+      item.sourceSpan.endLine,
+    ]),
+    trace.rawLines.map((line) => [
+      line.lineNumber,
+      line.classification,
+      line.disposition,
+      line.reasonCode,
+      line.unrecognizedContentBlocks,
+    ]),
+    trace.condensed.level2Items.map((l2) => [l2.itemId, l2.kind, l2.contentDigest]),
+  ]);
 }
 
 export function buildSessionExtractionTrace(
@@ -1321,6 +1365,9 @@ export function buildSessionExtractionTrace(
       }));
       const hasNote = questions.some((q) => Boolean(q.freeTextNote));
       const hasSel = questions.some((q) => q.selectedOptionLabels.length > 0);
+      const followupExcerpt = draft.followupPromptExcerpt
+        ? maybeRedact(draft.followupPromptExcerpt, options.redactSecrets, hits)
+        : null;
       const item: CanonicalStructuredDecisionItem = {
         id,
         contentDigest: sha256CanonicalJsonDigest([
@@ -1329,6 +1376,7 @@ export function buildSessionExtractionTrace(
           draft.decisionToolName,
           draft.resolutionState,
           questions,
+          followupExcerpt,
           draft.sourceSpan.startLine,
           draft.sourceSpan.endLine,
         ]),
@@ -1347,9 +1395,7 @@ export function buildSessionExtractionTrace(
         toolCallId: draft.toolCallId,
         questions,
         resolutionState: draft.resolutionState,
-        followupPromptExcerpt: draft.followupPromptExcerpt
-          ? maybeRedact(draft.followupPromptExcerpt, options.redactSecrets, hits)
-          : null,
+        followupPromptExcerpt: followupExcerpt,
       };
       canonicalItems.push(item);
       totalRedactionHits += hits.length;

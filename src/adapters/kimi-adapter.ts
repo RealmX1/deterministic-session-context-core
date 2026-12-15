@@ -143,12 +143,26 @@ export function parseKimiTranscript(
     const locator = `line-${line.lineNumber}`;
 
     if (agentId && agentId !== "main") {
-      claimRawLineAsMetadata(rawRec, {
-        disposition: "removed_noise_or_meta",
-        reasonCode: "kimi_non_main_agent",
-        upstreamValue: agentId,
-        detail: `Kimi 子代理 (${agentId}) 事件，过滤仅保留 main`,
-      });
+      const isKnownKimiType =
+        type === "turn.prompt" ||
+        type === "context.append_message" ||
+        type === "context.append_loop_event" ||
+        type === "profile.bind" ||
+        KIMI_KNOWN_TOP_LEVEL_META_TYPES.has(type);
+      if (isKnownKimiType) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "kimi_non_main_agent",
+          upstreamValue: agentId,
+          detail: `Kimi 子代理 (${agentId}) 事件，过滤仅保留 main`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          type,
+          `Kimi 非 main 代理中未在白名单的顶层记录类型 (${type})`,
+        );
+      }
       continue;
     }
 
@@ -327,6 +341,12 @@ export function parseKimiTranscript(
     if (type === "context.append_loop_event") {
       const ev = isRecord(val.event) ? val.event : null;
       if (!ev) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "kimi_loop_lifecycle",
+          upstreamValue: "missing_event",
+          detail: "Kimi context.append_loop_event 缺少 event 负载",
+        });
         continue;
       }
       const evType = asString(ev.type);
@@ -344,17 +364,38 @@ export function parseKimiTranscript(
         const buf = getOrCreateStep(stepKey, ts);
         if (partType === "think") {
           const thinkText = asString(part?.think) ?? asString(part?.text) ?? "";
-          if (thinkText) {
+          if (thinkText.trim()) {
             buf.thinkChunks.push(thinkText);
             buf.thinkLines.push(line.lineNumber);
+          } else {
+            claimRawLineAsMetadata(rawRec, {
+              disposition: "removed_noise_or_meta",
+              reasonCode: "kimi_loop_lifecycle",
+              upstreamValue: "content.part:empty_think",
+              detail: "Kimi 空或纯空白思考增量分块",
+            });
           }
         } else if (partType === "text") {
           const txt = asString(part?.text) ?? "";
-          if (txt) {
+          if (txt.trim()) {
             buf.textChunks.push(txt);
             buf.textLines.push(line.lineNumber);
+          } else {
+            claimRawLineAsMetadata(rawRec, {
+              disposition: "removed_noise_or_meta",
+              reasonCode: "kimi_loop_lifecycle",
+              upstreamValue: "content.part:empty_text",
+              detail: "Kimi 空或纯空白文本增量分块",
+            });
           }
-        } else if (part && (!partType || !KIMI_KNOWN_CONTENT_PART_TYPES.has(partType))) {
+        } else if (partType && KIMI_KNOWN_CONTENT_PART_TYPES.has(partType)) {
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode: "kimi_loop_lifecycle",
+            upstreamValue: `content.part:${partType}`,
+            detail: `Kimi 已知非文本分块 (${partType})`,
+          });
+        } else if (part) {
           rawRec.unrecognizedContentBlocks += 1;
         }
         continue;

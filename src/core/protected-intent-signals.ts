@@ -115,11 +115,33 @@ export function findLevel0EntryIndexForSignal(
   return -1;
 }
 
+const TRUNCATION_MARKERS = [
+  "...[TRUNCATED]...",
+  "…[TRUNCATED]…",
+  "...(budget truncated)",
+  "...(已截断)",
+];
+
+/**
+ * 提取信号尾部锚点：遇到截断标记时只取最后一个截断标记之后的真实尾部片段，
+ * 绝不将截断标记替换为空串而粘连首尾碎片。
+ */
 function extractTailAnchor(text: string): string {
-  const cleaned = text
-    .replace(/\.\.\.\[TRUNCATED\]\.\.\./g, "")
-    .replace(/\.\.\.\(budget truncated\)/g, "")
-    .trim();
+  let working = text;
+  let lastMarkerEnd = -1;
+  for (const marker of TRUNCATION_MARKERS) {
+    const idx = working.lastIndexOf(marker);
+    if (idx >= 0) {
+      const end = idx + marker.length;
+      if (end > lastMarkerEnd) {
+        lastMarkerEnd = end;
+      }
+    }
+  }
+  if (lastMarkerEnd >= 0) {
+    working = working.slice(lastMarkerEnd);
+  }
+  const cleaned = working.trim();
   if (!cleaned) {
     return "";
   }
@@ -132,20 +154,92 @@ function extractTailAnchor(text: string): string {
   return chars.slice(Math.max(0, chars.length - 24)).join("");
 }
 
+const LEVEL0_TOP_LEVEL_BOUNDARY_PATTERNS: readonly RegExp[] = [
+  /^## 👤 用户 \[Turn \d+ · L\d+/,
+  /^## 🗳️ 结构化用户决策 \[.+ · L\d+-\d+\]$/,
+  /^## 📋 (?:计划已批准|计划被拒绝|计划拒绝后的修改指令|计划已提出（无结构化表态记录）|计划提议) \[Turn \d+ · L\d+-\d+\]$/,
+  /^## ⛔ 用户拒绝工具调用 \[.+ · L\d+-\d+\]$/,
+  /^## 🤖 Assistant \[(?:本轮最终回复|决策前关键分析|中途实质性分析) · Turn \d+ · L\d+\]$/,
+  /^> ▸ \*\*\[过程组 `ag-\d+`\]\*\*/,
+  /^> \.\.\.\(因整包字节预算已省略 \d+ 条较早的 Level 0 记录\)\.\.\.$/,
+];
+
+function isLevel0TopLevelBoundaryLine(line: string): boolean {
+  return LEVEL0_TOP_LEVEL_BOUNDARY_PATTERNS.some((re) => re.test(line));
+}
+
 /**
- * 核验指定受保护信号在落盘的 Level 0 Markdown 中是否仍可达（供物化与 verify-bundle 共用）。
+ * 按 DSCC 顶层记录固定角标格式切出 Level 0 中对应单条记录的完整节区（标题 + 正文），
+ * 绝不把用户输入或被拒计划正文内部自带的 Markdown 二级标题 `## ` 误判为记录边界。
+ */
+function extractLevel0EntrySection(
+  level0Markdown: string,
+  signal: StrictIntentEvidenceSignal,
+): { heading: string; body: string } | null {
+  const lines = level0Markdown.split(/\r?\n/);
+  const lineTokenRe = new RegExp(`\\bL${signal.startLine}(?:\\b|-)`);
+
+  const matchesChannelHeading = (heading: string): boolean => {
+    if (!isLevel0TopLevelBoundaryLine(heading)) {
+      return false;
+    }
+    if (signal.channel === "typed_user_prompt") {
+      return heading.startsWith("## 👤 用户 ");
+    }
+    if (
+      signal.channel === "structured_question_selected_option" ||
+      signal.channel === "structured_question_free_text_note" ||
+      isUserRejectedWithoutAnsweringSignal(signal)
+    ) {
+      return heading.startsWith("## 🗳️ 结构化用户决策 ");
+    }
+    if (
+      signal.channel === "plan_rejection_repudiated_plan_body" ||
+      signal.channel === "plan_rejection_followup_instruction"
+    ) {
+      return heading.startsWith("## 📋 ");
+    }
+    if (signal.channel === "tool_use_rejection") {
+      return heading.startsWith("## ⛔ 用户拒绝工具调用 ");
+    }
+    return heading.startsWith("## ");
+  };
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (!lineTokenRe.test(line) || !matchesChannelHeading(line)) {
+      continue;
+    }
+    const bodyLines: string[] = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j]!;
+      if (isLevel0TopLevelBoundaryLine(next)) {
+        break;
+      }
+      bodyLines.push(next);
+    }
+    return {
+      heading: line,
+      body: bodyLines.join("\n").trim(),
+    };
+  }
+  return null;
+}
+
+/**
+ * 核验指定受保护信号在落盘的 Level 0 Markdown 对应条目节区内是否仍可达（供物化与 verify-bundle 共用）。
  */
 export function isProtectedSignalReachableInLevel0(
   signal: StrictIntentEvidenceSignal,
   level0Markdown: string,
 ): boolean {
-  const lineMarker = `L${signal.startLine}`;
-  if (!level0Markdown.includes(lineMarker)) {
+  const section = extractLevel0EntrySection(level0Markdown, signal);
+  if (!section) {
     return false;
   }
 
   if (isUserRejectedWithoutAnsweringSignal(signal)) {
-    return level0Markdown.includes("user_rejected_without_answering");
+    return section.heading.includes("user_rejected_without_answering");
   }
 
   if (signal.channel === "structured_question_selected_option") {
@@ -156,21 +250,55 @@ export function isProtectedSignalReachableInLevel0(
     if (parts.length === 0) {
       return true;
     }
-    return parts.some((p) => {
+    // 只在用户实际选择行（- ✅ **...** / - **用户选择**：...）内校验，绝不把问题原文误当用户选择
+    const selectionLines = section.body
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("- **用户选择**：") || l.startsWith("- ✅ "));
+    if (selectionLines.length === 0) {
+      return false;
+    }
+    const selectionText = selectionLines.join("\n");
+    return parts.every((p) => {
       const anchor = extractTailAnchor(p);
-      return anchor.length > 0 && level0Markdown.includes(anchor);
+      return anchor.length > 0 && selectionText.includes(anchor);
     });
+  }
+
+  if (signal.channel === "structured_question_free_text_note") {
+    const anchor = extractTailAnchor(signal.text);
+    if (anchor.length === 0) {
+      return true;
+    }
+    const answerLines = section.body
+      .split(/\r?\n/)
+      .filter(
+        (l) =>
+          l.startsWith("- **用户自由备注") ||
+          l.startsWith("- **用户回答") ||
+          l.startsWith("> 紧随手打摘录"),
+      );
+    if (answerLines.length > 0) {
+      return answerLines.join("\n").includes(anchor);
+    }
+    return section.body.includes(anchor);
   }
 
   if (signal.channel === "tool_use_rejection") {
     const stripped = signal.text.replace(/^\[拒绝调用[^\]]*\]\s*/, "").trim();
     const anchor = extractTailAnchor(stripped || signal.text);
-    return anchor.length === 0 || level0Markdown.includes(anchor);
+    if (anchor.length === 0) {
+      return true;
+    }
+    const rejectionLines = section.body
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("- 拒绝记录："));
+    const targetText = rejectionLines.length > 0 ? rejectionLines.join("\n") : section.body;
+    return targetText.includes(anchor);
   }
 
   const anchor = extractTailAnchor(signal.text);
   if (anchor.length === 0) {
     return true;
   }
-  return level0Markdown.includes(anchor);
+  return section.body.includes(anchor);
 }

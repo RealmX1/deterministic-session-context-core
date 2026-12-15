@@ -12,7 +12,10 @@ import {
   sha256Digest,
 } from "../core/crypto-and-canonical-json.ts";
 import { DsccError } from "../core/errors.ts";
-import type { Level2VerificationProgress } from "../core/materialization-observation.ts";
+import type {
+  Level2ProgressByKind,
+  Level2VerificationProgress,
+} from "../core/materialization-observation.ts";
 import { isProtectedSignalReachableInLevel0 } from "../core/protected-intent-signals.ts";
 import { utf8ByteLength } from "../core/redaction-and-noise.ts";
 import type {
@@ -46,8 +49,18 @@ export interface BundleVerificationReport {
 }
 
 export type BundleVerificationOutcome =
-  | { ok: true; report: BundleVerificationReport; level2: Level2VerificationProgress }
-  | { ok: false; error: unknown; level2: Level2VerificationProgress | null };
+  | {
+      ok: true;
+      report: BundleVerificationReport;
+      level2: Level2VerificationProgress;
+      level2ByKind: Level2ProgressByKind;
+    }
+  | {
+      ok: false;
+      error: unknown;
+      level2: Level2VerificationProgress | null;
+      level2ByKind: Level2ProgressByKind | null;
+    };
 
 export interface CompletionMarkerV2 {
   schemaVersion: string;
@@ -143,6 +156,7 @@ export function tryVerifyProgressiveContextBundle(
   options?: VerifyBundleOptions,
 ): BundleVerificationOutcome {
   let level2: Level2VerificationProgress | null = null;
+  let level2ByKind: Level2ProgressByKind | null = null;
   try {
     const resolvedRoot = path.resolve(bundleDir);
     if (!fs.existsSync(resolvedRoot)) {
@@ -183,6 +197,48 @@ export function tryVerifyProgressiveContextBundle(
     }
 
     const manifest = rawObj as unknown as ProgressiveContextBundleManifest;
+
+    // 只要 manifest.itemIndex 结构合法，立刻初始化总计与按 kind 的 L2 四态进度，避免后续文件缺失丢失候选全集
+    const VALID_L2_KINDS = new Set(["tool_step", "reasoning_block", "narrative_overflow", "source_evidence"]);
+    if (
+      Array.isArray(manifest.itemIndex) &&
+      manifest.itemIndex.every(
+        (e) =>
+          typeof e === "object" &&
+          e !== null &&
+          !Array.isArray(e) &&
+          typeof e.kind === "string" &&
+          VALID_L2_KINDS.has(e.kind),
+      )
+    ) {
+      const candidates = manifest.itemIndex.length;
+      const initialOmitted = manifest.itemIndex.filter((e) => e.omittedDueToBundleBudget).length;
+      level2 = {
+        candidates,
+        verified: 0,
+        omittedByBudget: initialOmitted,
+        failed: 0,
+        unchecked: candidates - initialOmitted,
+      };
+      level2ByKind = {};
+      for (const entry of manifest.itemIndex) {
+        const k = entry.kind;
+        const cur = level2ByKind[k] ?? {
+          candidates: 0,
+          verified: 0,
+          omittedByBudget: 0,
+          failed: 0,
+          unchecked: 0,
+        };
+        cur.candidates += 1;
+        if (entry.omittedDueToBundleBudget) {
+          cur.omittedByBudget += 1;
+        } else {
+          cur.unchecked += 1;
+        }
+        level2ByKind[k] = cur;
+      }
+    }
 
     if (!manifest.dialect || manifest.dialect === "unknown_dialect") {
       throw new DsccError(
@@ -279,18 +335,33 @@ export function tryVerifyProgressiveContextBundle(
       );
     }
 
-    if (!Array.isArray(manifest.groupIndex) || !Array.isArray(manifest.itemIndex)) {
+    if (!Array.isArray(manifest.groupIndex) || !Array.isArray(manifest.itemIndex) || !level2 || !level2ByKind) {
       throw new DsccError("E_INVALID_MANIFEST", "manifest 缺少 groupIndex 或 itemIndex 数组");
     }
 
-    const candidates = manifest.itemIndex.length;
-    const initialOmitted = manifest.itemIndex.filter((e) => e.omittedDueToBundleBudget).length;
-    level2 = {
-      candidates,
-      verified: 0,
-      omittedByBudget: initialOmitted,
-      failed: 0,
-      unchecked: candidates - initialOmitted,
+    const markItemFailed = (kind: ProgressiveContextBundleManifest["itemIndex"][number]["kind"], wasOmitted: boolean): void => {
+      if (wasOmitted) {
+        level2!.omittedByBudget -= 1;
+      } else {
+        level2!.unchecked -= 1;
+      }
+      level2!.failed += 1;
+      const kb = level2ByKind![kind];
+      if (kb) {
+        if (wasOmitted) kb.omittedByBudget -= 1;
+        else kb.unchecked -= 1;
+        kb.failed += 1;
+      }
+    };
+
+    const markItemVerified = (kind: ProgressiveContextBundleManifest["itemIndex"][number]["kind"]): void => {
+      level2!.unchecked -= 1;
+      level2!.verified += 1;
+      const kb = level2ByKind![kind];
+      if (kb) {
+        kb.unchecked -= 1;
+        kb.verified += 1;
+      }
     };
 
     const itemFiles = new Map<string, string>();
@@ -300,8 +371,7 @@ export function tryVerifyProgressiveContextBundle(
     for (const entry of manifest.itemIndex) {
       if (entry.omittedDueToBundleBudget) {
         if (entry.filePath !== null) {
-          level2.omittedByBudget -= 1;
-          level2.failed += 1;
+          markItemFailed(entry.kind, true);
           throw new DsccError(
             "E_INVALID_MANIFEST",
             `已省略 L2 条目 ${entry.itemId} 的 filePath 必须为 null，实际为 ${String(entry.filePath)}`,
@@ -311,8 +381,7 @@ export function tryVerifyProgressiveContextBundle(
       }
 
       if (!entry.filePath || !entry.filePath.startsWith("items/")) {
-        level2.unchecked -= 1;
-        level2.failed += 1;
+        markItemFailed(entry.kind, false);
         throw new DsccError(
           "E_DANGLING_REFERENCE",
           `L2 条目 ${entry.itemId} 的 filePath 非法或缺失：${String(entry.filePath)}`,
@@ -320,26 +389,33 @@ export function tryVerifyProgressiveContextBundle(
       }
       const itemAbsPath = resolveSafeInsideRoot(rootRealPath, entry.filePath);
       if (!itemAbsPath) {
-        level2.unchecked -= 1;
-        level2.failed += 1;
+        markItemFailed(entry.kind, false);
         throw new DsccError(
           "E_DANGLING_REFERENCE",
           `L2 条目 ${entry.itemId} 指向的文件不存在或越界：${entry.filePath}`,
         );
       }
-      const bodyText = fs.readFileSync(itemAbsPath, "utf8");
+      let bodyText: string;
+      try {
+        bodyText = fs.readFileSync(itemAbsPath, "utf8");
+      } catch (readErr) {
+        markItemFailed(entry.kind, false);
+        throw new DsccError(
+          "E_DANGLING_REFERENCE",
+          `L2 条目 ${entry.itemId} 读取失败（${entry.filePath}）：${readErr instanceof Error ? readErr.message : String(readErr)}`,
+          { cause: readErr },
+        );
+      }
       const bodyBytes = utf8ByteLength(bodyText);
       if (bodyBytes <= 0) {
-        level2.unchecked -= 1;
-        level2.failed += 1;
+        markItemFailed(entry.kind, false);
         throw new DsccError(
           "E_NO_MATERIALIZED_L2",
           `L2 条目 ${entry.itemId} 文件字节数为 0：${entry.filePath}`,
         );
       }
       if (!entry.evidenceBearing || PLACEHOLDER_ONLY_RE.test(bodyText)) {
-        level2.unchecked -= 1;
-        level2.failed += 1;
+        markItemFailed(entry.kind, false);
         throw new DsccError(
           "E_NO_MATERIALIZED_L2",
           `L2 条目 ${entry.itemId} 不具备真实证据正文（禁止以加密占位符或空模板充数）`,
@@ -348,8 +424,7 @@ export function tryVerifyProgressiveContextBundle(
       }
       const actualDigest = sha256Digest(bodyText);
       if (actualDigest !== entry.contentDigest) {
-        level2.unchecked -= 1;
-        level2.failed += 1;
+        markItemFailed(entry.kind, false);
         throw new DsccError(
           "E_DIGEST_MISMATCH",
           `L2 条目 ${entry.itemId} 内容摘要不一致：manifest=${entry.contentDigest}，磁盘=${actualDigest}`,
@@ -360,8 +435,7 @@ export function tryVerifyProgressiveContextBundle(
       itemFiles.set(entry.filePath, bodyText);
       verifiedItemRelPaths.add(entry.filePath);
       verifiedBodies += 1;
-      level2.unchecked -= 1;
-      level2.verified += 1;
+      markItemVerified(entry.kind);
     }
 
     const groupFiles = new Map<string, string>();
@@ -488,12 +562,14 @@ export function tryVerifyProgressiveContextBundle(
         unresolvedConflictCount: unresolvedConflicts.length,
       },
       level2,
+      level2ByKind,
     };
   } catch (err) {
     return {
       ok: false,
       error: err,
       level2,
+      level2ByKind,
     };
   }
 }
