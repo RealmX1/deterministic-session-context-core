@@ -9,6 +9,7 @@
  *   discover-local-sessions 只读扫描本机 5 家 Harness 会话并反查本地 Kanban 任务名
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,16 +18,26 @@ import { extractAntigravitySessionIdFromPath } from "../adapters/antigravity-ada
 import {
   VALID_HARNESS_KINDS,
   isValidHarnessKind,
-  parseTranscriptWithAdapter,
 } from "../adapters/detect-harness.ts";
 import {
+  DEFAULT_BUNDLE_MAX_TOTAL_BYTES,
   inspectProgressiveContextBundle,
-  materializeProgressiveContextBundle,
+  tryMaterializeProgressiveContextBundle,
 } from "../bundle/progressive-context-bundle.ts";
 import { verifyProgressiveContextBundle } from "../bundle/verify-bundle.ts";
 import { isDsccError } from "../core/errors.ts";
 import type { Digest, HarnessKind, ProjectionOptions } from "../core/schema.ts";
-import { buildSessionExtractionTrace } from "../core/timeline-and-projections.ts";
+import {
+  assertQualityFacts,
+  createAcquisitionFailureFacts,
+  normalizeReplayOptions,
+  observeExtraction,
+  withMaterialization,
+  type AcquisitionFailureCode,
+  type QualityFacts,
+  type ReplayOptions,
+  type SourceInputIdentity,
+} from "../quality/index.ts";
 
 export interface DiscoveredLocalSession {
   harness: HarnessKind;
@@ -327,6 +338,7 @@ const STRICT_VALUE_FLAGS = new Set<string>([
   "generated-at",
   "expected-source-digest",
   "expected-parser-version",
+  "quality-facts-out",
 ]);
 
 // 布尔开关支持裸写法（--redact）、空格赋值（--redact false）与等号赋值（--redact=false）
@@ -444,12 +456,12 @@ function printUsage(): void {
     "          [--projection condensed|intent|trace|markdown]",
     "          [--keep-substantive-in-level0 true|false]",
     "          [--hide-programmatic true|false] [--drop-pure-ack true|false]",
-    "          [--redact true|false] [--out <file>]",
+    "          [--redact true|false] [--out <file>] [--quality-facts-out <file>]",
     "",
     "  materialize-bundle --input <jsonl> --out-dir <dir> [--harness auto|...]",
     "                     [--keep-substantive-in-level0 true|false] [--max-total-bytes N]",
     "                     [--source-uri <uri>] [--generated-at <iso>]",
-    "                     [--allow-unresolved-conflicts true|false]（强制启用 secrets 脱敏）",
+    "                     [--allow-unresolved-conflicts true|false] [--quality-facts-out <file>]（强制启用 secrets 脱敏）",
     "",
     "  verify-bundle --bundle-dir <dir> [--expected-source-digest sha256:...]",
     "                [--expected-parser-version <ver>] [--allow-unresolved-conflicts true|false]",
@@ -473,6 +485,60 @@ function validateHarnessFlag(raw: string | undefined): {
   return {
     ok: false,
     error: `错误：不支持的 --harness "${val}"（允许值：auto, ${VALID_HARNESS_KINDS.join(", ")}）`,
+  };
+}
+
+function writeQualityFactsBestEffort(outPath: string | undefined, facts: QualityFacts): void {
+  if (!outPath) {
+    return;
+  }
+  try {
+    assertQualityFacts(facts);
+    const resolved = path.resolve(outPath);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, JSON.stringify(facts, null, 2) + "\n", "utf8");
+  } catch (err) {
+    process.stderr.write(
+      `警告：写入 --quality-facts-out (${outPath}) 失败（不影响业务退出码）：${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
+}
+
+function classifyFsReadError(err: unknown): AcquisitionFailureCode {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === "ENOENT" || code === "ENOTDIR") {
+    return "file_missing";
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return "permission_denied";
+  }
+  return "read_error";
+}
+
+function readSingleTranscriptInput(
+  inputPath: string,
+  replayOptions: ReplayOptions,
+  qualityFactsOut: string | undefined,
+): { text: string; source: SourceInputIdentity } {
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(inputPath);
+  } catch (err) {
+    if (qualityFactsOut) {
+      const acqFacts = createAcquisitionFailureFacts(classifyFsReadError(err), replayOptions);
+      writeQualityFactsBestEffort(qualityFactsOut, acqFacts);
+    }
+    throw err;
+  }
+  const byteDigest = `sha256:${createHash("sha256").update(buf).digest("hex")}` as Digest;
+  return {
+    text: buf.toString("utf8"),
+    source: {
+      role: "transcript",
+      ordinal: 0,
+      byteLength: buf.byteLength,
+      byteDigest,
+    },
   };
 }
 
@@ -550,7 +616,7 @@ export function runCli(argv: readonly string[]): number {
         return 2;
       }
 
-      const raw = fs.readFileSync(inputPath, "utf8");
+      const qualityFactsOut = flags["quality-facts-out"];
       const options: ProjectionOptions = {
         keepSubstantiveMidTurnInLevel0: keepSub.value,
         hideProgrammaticInjectionsInCondensed: hideProg.value,
@@ -558,9 +624,24 @@ export function runCli(argv: readonly string[]): number {
         redactSecrets: redact.value,
         canonicalSourceUri: flags["source-uri"] ?? null,
       };
+      const replayOptions = normalizeReplayOptions(harnessRes.value, options, null);
+      const { text: raw, source } = readSingleTranscriptInput(
+        inputPath,
+        replayOptions,
+        qualityFactsOut,
+      );
 
-      const parsed = parseTranscriptWithAdapter(raw, harnessRes.value, inputPath);
-      const trace = buildSessionExtractionTrace(parsed, options);
+      const observed = observeExtraction({
+        input: { kind: "single", text: raw, sourceFile: inputPath, source },
+        requestedHarness: harnessRes.value,
+        projection: options,
+        materialization: null,
+      });
+      writeQualityFactsBestEffort(qualityFactsOut, observed.facts);
+      if (!observed.ok) {
+        throw observed.error;
+      }
+      const trace = observed.trace;
 
       let outputText: string;
       if (projection === "markdown") {
@@ -657,7 +738,8 @@ export function runCli(argv: readonly string[]): number {
         return 2;
       }
 
-      const raw = fs.readFileSync(inputPath, "utf8");
+      const qualityFactsOut = flags["quality-facts-out"];
+      const effectiveMaxTotalBytes = maxTotalBytes ?? DEFAULT_BUNDLE_MAX_TOTAL_BYTES;
       const options: ProjectionOptions = {
         keepSubstantiveMidTurnInLevel0: keepSub.value,
         hideProgrammaticInjectionsInCondensed: hideProg.value,
@@ -665,14 +747,38 @@ export function runCli(argv: readonly string[]): number {
         redactSecrets: true,
         canonicalSourceUri: flags["source-uri"] ?? null,
       };
-      const parsed = parseTranscriptWithAdapter(raw, harnessRes.value, inputPath);
-      const trace = buildSessionExtractionTrace(parsed, options);
-      const manifest = materializeProgressiveContextBundle(trace, outDir, {
-        maxTotalBytes,
+      const matReplay = {
+        maxTotalBytes: effectiveMaxTotalBytes,
+        allowUnresolvedConflicts: allowUnresolved.value,
+      };
+      const replayOptions = normalizeReplayOptions(harnessRes.value, options, matReplay);
+      const { text: raw, source } = readSingleTranscriptInput(
+        inputPath,
+        replayOptions,
+        qualityFactsOut,
+      );
+
+      const observed = observeExtraction({
+        input: { kind: "single", text: raw, sourceFile: inputPath, source },
+        requestedHarness: harnessRes.value,
+        projection: options,
+        materialization: matReplay,
+      });
+      if (!observed.ok) {
+        writeQualityFactsBestEffort(qualityFactsOut, observed.facts);
+        throw observed.error;
+      }
+      const matOutcome = tryMaterializeProgressiveContextBundle(observed.trace, outDir, {
+        maxTotalBytes: effectiveMaxTotalBytes,
         generatedAtIso: flags["generated-at"],
         allowUnresolvedConflicts: allowUnresolved.value,
       });
-      process.stdout.write(JSON.stringify(manifest, null, 2) + "\n");
+      const finalFacts = withMaterialization(observed.facts, matOutcome.observation);
+      writeQualityFactsBestEffort(qualityFactsOut, finalFacts);
+      if (!matOutcome.ok) {
+        throw matOutcome.error;
+      }
+      process.stdout.write(JSON.stringify(matOutcome.manifest, null, 2) + "\n");
       return 0;
     }
 
