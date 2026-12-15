@@ -5,3 +5,6 @@ export * from "./stable-identity.ts";
 export * from "./verification-guards.ts";
 export * from "./redaction-and-noise.ts";
 export * from "./timeline-and-projections.ts";
+export * from "./materialization-observation.ts";
+export * from "./protected-intent-signals.ts";
+export * from "./budgeted-projections.ts";

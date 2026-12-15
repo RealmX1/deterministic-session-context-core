@@ -5,7 +5,7 @@
 
 export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
 
-export const DSCC_PARSER_VERSION = "2.0.0";
+export const DSCC_PARSER_VERSION = "2.1.0";
 
 export type TranscriptDialect =
   | "claude.native.v1"

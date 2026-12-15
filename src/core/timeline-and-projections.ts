@@ -351,11 +351,10 @@ function buildActivityGroupSummaryLine(group: ActivityGroup): string {
   return parts.join(" · ");
 }
 
-function renderCondensedMarkdown(
+export function renderCondensedHeaderMarkdown(
   harness: HarnessKind,
   sessionId: string | null,
   sourceFile: string,
-  level0Entries: readonly Level0Entry[],
   options: ResolvedProjectionOptions,
 ): string {
   const lines: string[] = [];
@@ -376,132 +375,138 @@ function renderCondensedMarkdown(
   lines.push("> **背景权威边界说明**：本文件是从上游会话确定性提取的历史上下文快照，用于快速对齐目标、已做决策与约束，不自动代表新一轮真人批准或覆盖当前任务规则。");
   lines.push("");
   lines.push("---");
-  lines.push("");
+  return lines.join("\n");
+}
 
-  for (const entry of level0Entries) {
-    if (entry.entryKind === "activity_group") {
-      const g = entry.group;
-      lines.push(`> ▸ **[过程组 \`${g.groupId}\`]** ${g.summaryLine}`);
-      lines.push(
-        `> 下探过程叙事与骨架：\`Read("groups/${g.groupId}.md")\` ｜ 跨折叠全文检索：\`Grep("<关键词>", path="items/")\``,
-      );
-      lines.push("");
-      continue;
-    }
-
-    const item = entry.item;
-    if (item.kind === "user_prompt") {
-      const badges: string[] = [`Turn ${item.turnNumber}`, `L${item.sourceSpan.startLine}`];
-      if (item.authorship === "programmatic_injection") {
-        badges.push("程序化注入 · 仅情境");
-      } else {
-        badges.push("人类输入");
-      }
-      if (item.isPureAcknowledgement) {
-        badges.push("纯确认词");
-      }
-      lines.push(`## 👤 用户 [${badges.join(" · ")}]`);
-      lines.push("");
-      lines.push(item.text);
-      lines.push("");
-      continue;
-    }
-
-    if (item.kind === "structured_user_decision") {
-      lines.push(
-        `## 🗳️ 结构化用户决策 [${item.decisionToolName} · ${item.resolutionState} · L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}]`,
-      );
-      lines.push("");
-      for (let qIdx = 0; qIdx < item.questions.length; qIdx += 1) {
-        const q = item.questions[qIdx]!;
-        lines.push(`### Q${qIdx + 1}${q.header ? `（${q.header}）` : ""}：${q.questionText}`);
-        if (q.options.length > 0) {
-          for (const opt of q.options) {
-            const chosen = q.selectedOptionLabels.includes(opt.label);
-            const mark = chosen ? "✅" : "○";
-            lines.push(
-              `- ${mark} **${opt.label}**${opt.description ? ` — ${opt.description}` : ""}`,
-            );
-          }
-        }
-        if (q.selectedOptionLabels.length > 0) {
-          lines.push(`- **用户选择**：${q.selectedOptionLabels.join("；")}`);
-        }
-        if (q.freeTextNote) {
-          lines.push(`- **用户自由备注 / 补充说明**：${q.freeTextNote}`);
-        } else if (q.selectedOptionLabels.length === 0 && q.rawAnswerText) {
-          lines.push(`- **用户回答**：${q.rawAnswerText}`);
-        }
-        lines.push("");
-      }
-      if (item.followupPromptExcerpt) {
-        lines.push(`> 紧随手打摘录：${item.followupPromptExcerpt}`);
-        lines.push("");
-      }
-      continue;
-    }
-
-    if (item.kind === "plan_lifecycle_event") {
-      const stageLabel =
-        item.stage === "approved"
-          ? "计划已批准"
-          : item.stage === "rejected"
-            ? "计划被拒绝"
-            : item.stage === "rejected_followup"
-              ? "计划拒绝后的修改指令"
-              : item.stage === "proposed_without_recorded_verdict"
-                ? "计划已提出（无结构化表态记录）"
-                : "计划提议";
-      lines.push(
-        `## 📋 ${stageLabel} [Turn ${item.turnNumber} · L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}]`,
-      );
-      lines.push("");
-      if (item.planFilePath) {
-        lines.push(`- 计划文件：\`${item.planFilePath}\``);
-      }
-      if (item.followupInstructionText) {
-        lines.push(item.followupInstructionText);
-      } else if (item.planText) {
-        const excerpt =
-          item.planText.length > 2400 ? `${item.planText.slice(0, 2400)}\n...(已截断)` : item.planText;
-        lines.push(excerpt);
-      } else if (item.approvalEvidence) {
-        lines.push(item.approvalEvidence);
-      }
-      lines.push("");
-      continue;
-    }
-
-    if (item.kind === "tool_rejection_event") {
-      lines.push(
-        `## ⛔ 用户拒绝工具调用 [${item.toolName} · L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}]`,
-      );
-      lines.push("");
-      if (item.toolInputSummary) {
-        lines.push(`- 被拒目标：\`${item.toolInputSummary}\``);
-      }
-      lines.push(`- 拒绝记录：${item.rejectionText}`);
-      lines.push("");
-      continue;
-    }
-
-    if (item.kind === "assistant_message") {
-      const tierLabel =
-        item.tier === "turn_final_response"
-          ? "本轮最终回复"
-          : item.tier === "pre_decision_context"
-            ? "决策前关键分析"
-            : "中途实质性分析";
-      lines.push(
-        `## 🤖 Assistant [${tierLabel} · Turn ${item.turnNumber} · L${item.sourceSpan.startLine}]`,
-      );
-      lines.push("");
-      lines.push(item.text);
-      lines.push("");
-    }
+export function renderLevel0EntryMarkdown(entry: Level0Entry): string {
+  const lines: string[] = [];
+  if (entry.entryKind === "activity_group") {
+    const g = entry.group;
+    lines.push(`> ▸ **[过程组 \`${g.groupId}\`]** ${g.summaryLine}`);
+    lines.push(
+      `> 下探过程叙事与骨架：\`Read("groups/${g.groupId}.md")\` ｜ 跨折叠全文检索：\`Grep("<关键词>", path="items/")\``,
+    );
+    return lines.join("\n");
   }
 
-  return lines.join("\n").trim() + "\n";
+  const item = entry.item;
+  if (item.kind === "user_prompt") {
+    const badges: string[] = [`Turn ${item.turnNumber}`, `L${item.sourceSpan.startLine}`];
+    if (item.authorship === "programmatic_injection") {
+      badges.push("程序化注入 · 仅情境");
+    } else {
+      badges.push("人类输入");
+    }
+    if (item.isPureAcknowledgement) {
+      badges.push("纯确认词");
+    }
+    lines.push(`## 👤 用户 [${badges.join(" · ")}]`);
+    lines.push("");
+    lines.push(item.text);
+    return lines.join("\n");
+  }
+
+  if (item.kind === "structured_user_decision") {
+    lines.push(
+      `## 🗳️ 结构化用户决策 [${item.decisionToolName} · ${item.resolutionState} · L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}]`,
+    );
+    lines.push("");
+    for (let qIdx = 0; qIdx < item.questions.length; qIdx += 1) {
+      const q = item.questions[qIdx]!;
+      lines.push(`### Q${qIdx + 1}${q.header ? `（${q.header}）` : ""}：${q.questionText}`);
+      if (q.options.length > 0) {
+        for (const opt of q.options) {
+          const chosen = q.selectedOptionLabels.includes(opt.label);
+          const mark = chosen ? "✅" : "○";
+          lines.push(
+            `- ${mark} **${opt.label}**${opt.description ? ` — ${opt.description}` : ""}`,
+          );
+        }
+      }
+      if (q.selectedOptionLabels.length > 0) {
+        lines.push(`- **用户选择**：${q.selectedOptionLabels.join("；")}`);
+      }
+      if (q.freeTextNote) {
+        lines.push(`- **用户自由备注 / 补充说明**：${q.freeTextNote}`);
+      } else if (q.selectedOptionLabels.length === 0 && q.rawAnswerText) {
+        lines.push(`- **用户回答**：${q.rawAnswerText}`);
+      }
+      lines.push("");
+    }
+    if (item.followupPromptExcerpt) {
+      lines.push(`> 紧随手打摘录：${item.followupPromptExcerpt}`);
+    }
+    return lines.join("\n").trimEnd();
+  }
+
+  if (item.kind === "plan_lifecycle_event") {
+    const stageLabel =
+      item.stage === "approved"
+        ? "计划已批准"
+        : item.stage === "rejected"
+          ? "计划被拒绝"
+          : item.stage === "rejected_followup"
+            ? "计划拒绝后的修改指令"
+            : item.stage === "proposed_without_recorded_verdict"
+              ? "计划已提出（无结构化表态记录）"
+              : "计划提议";
+    lines.push(
+      `## 📋 ${stageLabel} [Turn ${item.turnNumber} · L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}]`,
+    );
+    lines.push("");
+    if (item.planFilePath) {
+      lines.push(`- 计划文件：\`${item.planFilePath}\``);
+    }
+    if (item.followupInstructionText) {
+      lines.push(item.followupInstructionText);
+    } else if (item.planText) {
+      const excerpt =
+        item.planText.length > 2400 ? `${item.planText.slice(0, 2400)}\n...(已截断)` : item.planText;
+      lines.push(excerpt);
+    } else if (item.approvalEvidence) {
+      lines.push(item.approvalEvidence);
+    }
+    return lines.join("\n");
+  }
+
+  if (item.kind === "tool_rejection_event") {
+    lines.push(
+      `## ⛔ 用户拒绝工具调用 [${item.toolName} · L${item.sourceSpan.startLine}-${item.sourceSpan.endLine}]`,
+    );
+    lines.push("");
+    if (item.toolInputSummary) {
+      lines.push(`- 被拒目标：\`${item.toolInputSummary}\``);
+    }
+    lines.push(`- 拒绝记录：${item.rejectionText}`);
+    return lines.join("\n");
+  }
+
+  const tierLabel =
+    item.tier === "turn_final_response"
+      ? "本轮最终回复"
+      : item.tier === "pre_decision_context"
+        ? "决策前关键分析"
+        : "中途实质性分析";
+  lines.push(
+    `## 🤖 Assistant [${tierLabel} · Turn ${item.turnNumber} · L${item.sourceSpan.startLine}]`,
+  );
+  lines.push("");
+  lines.push(item.text);
+  return lines.join("\n");
+}
+
+function renderCondensedMarkdown(
+  harness: HarnessKind,
+  sessionId: string | null,
+  sourceFile: string,
+  level0Entries: readonly Level0Entry[],
+  options: ResolvedProjectionOptions,
+): string {
+  const blocks: string[] = [
+    renderCondensedHeaderMarkdown(harness, sessionId, sourceFile, options),
+    ...level0Entries.map((entry) => renderLevel0EntryMarkdown(entry)),
+  ];
+  return blocks.join("\n\n").trim() + "\n";
 }
 
 function makeStrictSignal(

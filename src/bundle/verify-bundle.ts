@@ -12,8 +12,15 @@ import {
   sha256Digest,
 } from "../core/crypto-and-canonical-json.ts";
 import { DsccError } from "../core/errors.ts";
+import type { Level2VerificationProgress } from "../core/materialization-observation.ts";
+import { isProtectedSignalReachableInLevel0 } from "../core/protected-intent-signals.ts";
 import { utf8ByteLength } from "../core/redaction-and-noise.ts";
-import type { Digest, HarnessKind, TranscriptDialect } from "../core/schema.ts";
+import type {
+  Digest,
+  HarnessKind,
+  StrictIntentEvidenceSignal,
+  TranscriptDialect,
+} from "../core/schema.ts";
 import { assertPublishable } from "../core/verification-guards.ts";
 import type { ProgressiveContextBundleManifest } from "./progressive-context-bundle.ts";
 
@@ -37,6 +44,10 @@ export interface BundleVerificationReport {
   groupCount: number;
   unresolvedConflictCount: number;
 }
+
+export type BundleVerificationOutcome =
+  | { ok: true; report: BundleVerificationReport; level2: Level2VerificationProgress }
+  | { ok: false; error: unknown; level2: Level2VerificationProgress | null };
 
 export interface CompletionMarkerV2 {
   schemaVersion: string;
@@ -125,293 +136,385 @@ export function extractManifestCoreForRootDigest(
 }
 
 /**
+ * 不抛错的分层包强校验入口：保留中断前的 L2 四态验证进度（verified / omittedByBudget / failed / unchecked）。
+ */
+export function tryVerifyProgressiveContextBundle(
+  bundleDir: string,
+  options?: VerifyBundleOptions,
+): BundleVerificationOutcome {
+  let level2: Level2VerificationProgress | null = null;
+  try {
+    const resolvedRoot = path.resolve(bundleDir);
+    if (!fs.existsSync(resolvedRoot)) {
+      throw new DsccError("E_INVALID_MANIFEST", `分层包目录不存在：${resolvedRoot}`, {
+        details: { bundleDir: resolvedRoot },
+      });
+    }
+    const rootRealPath = fs.realpathSync(resolvedRoot);
+    const manifestPath = path.join(rootRealPath, "manifest.json");
+    if (!fs.existsSync(manifestPath)) {
+      throw new DsccError("E_INVALID_MANIFEST", `找不到 manifest.json：${manifestPath}`, {
+        details: { bundleDir: rootRealPath },
+      });
+    }
+
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    } catch (err) {
+      throw new DsccError(
+        "E_INVALID_MANIFEST",
+        `manifest.json JSON 解析失败：${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+
+    if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
+      throw new DsccError("E_INVALID_MANIFEST", "manifest.json 顶层必须为 JSON 对象");
+    }
+    const rawObj = parsedRaw as Record<string, unknown>;
+
+    if (rawObj.schemaVersion !== "2.0") {
+      throw new DsccError(
+        "E_LEGACY_CACHE_REJECTED",
+        `拒绝非 v2.0 分层包（观测到 schemaVersion=${String(rawObj.schemaVersion)}），旧版 v1 缓存不可复用`,
+        { details: { schemaVersion: rawObj.schemaVersion, bundleDir: rootRealPath } },
+      );
+    }
+
+    const manifest = rawObj as unknown as ProgressiveContextBundleManifest;
+
+    if (!manifest.dialect || manifest.dialect === "unknown_dialect") {
+      throw new DsccError(
+        "E_UNKNOWN_DIALECT",
+        `manifest.dialect 为非法或未知方言：${String(manifest.dialect)}`,
+        { details: { dialect: manifest.dialect } },
+      );
+    }
+
+    if (
+      options?.expectedParserVersion &&
+      manifest.parserVersion !== options.expectedParserVersion
+    ) {
+      throw new DsccError(
+        "E_LEGACY_CACHE_REJECTED",
+        `parserVersion 不匹配：期望 ${options.expectedParserVersion}，实际 ${manifest.parserVersion}`,
+        {
+          details: {
+            expectedParserVersion: options.expectedParserVersion,
+            actualParserVersion: manifest.parserVersion,
+          },
+        },
+      );
+    }
+
+    if (
+      options?.expectedSourceDigest &&
+      manifest.sourceDigest !== options.expectedSourceDigest
+    ) {
+      throw new DsccError(
+        "E_DIGEST_MISMATCH",
+        `sourceDigest 不匹配：期望 ${options.expectedSourceDigest}，实际 ${manifest.sourceDigest}`,
+        {
+          details: {
+            expectedSourceDigest: options.expectedSourceDigest,
+            actualSourceDigest: manifest.sourceDigest,
+          },
+        },
+      );
+    }
+
+    const unresolvedConflicts = Array.isArray(manifest.unresolvedSourceConflicts)
+      ? manifest.unresolvedSourceConflicts.filter((c) => !c.resolved)
+      : [];
+    if (!options?.allowUnresolvedConflicts && unresolvedConflicts.length > 0) {
+      throw new DsccError(
+        "E_UNRESOLVED_SOURCE_CONFLICT",
+        `存在 ${unresolvedConflicts.length} 项未解决的来源冲突，拒绝通过发布校验`,
+        {
+          details: {
+            unresolvedConflictCount: unresolvedConflicts.length,
+            conflictIds: unresolvedConflicts.map((c) => c.conflictId),
+          },
+        },
+      );
+    }
+
+    if (
+      !manifest.files ||
+      typeof manifest.files.condensedContextPath !== "string" ||
+      typeof manifest.files.intentEvidencePath !== "string"
+    ) {
+      throw new DsccError("E_INVALID_MANIFEST", "manifest.files 缺少必需路径字段");
+    }
+
+    const condensedPath = resolveSafeInsideRoot(rootRealPath, manifest.files.condensedContextPath);
+    if (!condensedPath) {
+      throw new DsccError(
+        "E_DANGLING_REFERENCE",
+        `无法安全定位或读取 condensedContextPath：${manifest.files.condensedContextPath}`,
+      );
+    }
+    const condensedContent = fs.readFileSync(condensedPath, "utf8");
+    if (utf8ByteLength(condensedContent) <= 0) {
+      throw new DsccError("E_INVALID_MANIFEST", "00-condensed-context.md 内容为空");
+    }
+
+    const intentPath = resolveSafeInsideRoot(rootRealPath, manifest.files.intentEvidencePath);
+    if (!intentPath) {
+      throw new DsccError(
+        "E_DANGLING_REFERENCE",
+        `无法安全定位或读取 intentEvidencePath：${manifest.files.intentEvidencePath}`,
+      );
+    }
+    const intentJson = fs.readFileSync(intentPath, "utf8");
+    let parsedIntent: unknown;
+    try {
+      parsedIntent = JSON.parse(intentJson);
+    } catch (err) {
+      throw new DsccError(
+        "E_INVALID_MANIFEST",
+        `01-intent-evidence.json 不是合法 JSON：${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+
+    if (!Array.isArray(manifest.groupIndex) || !Array.isArray(manifest.itemIndex)) {
+      throw new DsccError("E_INVALID_MANIFEST", "manifest 缺少 groupIndex 或 itemIndex 数组");
+    }
+
+    const candidates = manifest.itemIndex.length;
+    const initialOmitted = manifest.itemIndex.filter((e) => e.omittedDueToBundleBudget).length;
+    level2 = {
+      candidates,
+      verified: 0,
+      omittedByBudget: initialOmitted,
+      failed: 0,
+      unchecked: candidates - initialOmitted,
+    };
+
+    const itemFiles = new Map<string, string>();
+    const verifiedItemRelPaths = new Set<string>();
+    let verifiedBodies = 0;
+
+    for (const entry of manifest.itemIndex) {
+      if (entry.omittedDueToBundleBudget) {
+        if (entry.filePath !== null) {
+          level2.omittedByBudget -= 1;
+          level2.failed += 1;
+          throw new DsccError(
+            "E_INVALID_MANIFEST",
+            `已省略 L2 条目 ${entry.itemId} 的 filePath 必须为 null，实际为 ${String(entry.filePath)}`,
+          );
+        }
+        continue;
+      }
+
+      if (!entry.filePath || !entry.filePath.startsWith("items/")) {
+        level2.unchecked -= 1;
+        level2.failed += 1;
+        throw new DsccError(
+          "E_DANGLING_REFERENCE",
+          `L2 条目 ${entry.itemId} 的 filePath 非法或缺失：${String(entry.filePath)}`,
+        );
+      }
+      const itemAbsPath = resolveSafeInsideRoot(rootRealPath, entry.filePath);
+      if (!itemAbsPath) {
+        level2.unchecked -= 1;
+        level2.failed += 1;
+        throw new DsccError(
+          "E_DANGLING_REFERENCE",
+          `L2 条目 ${entry.itemId} 指向的文件不存在或越界：${entry.filePath}`,
+        );
+      }
+      const bodyText = fs.readFileSync(itemAbsPath, "utf8");
+      const bodyBytes = utf8ByteLength(bodyText);
+      if (bodyBytes <= 0) {
+        level2.unchecked -= 1;
+        level2.failed += 1;
+        throw new DsccError(
+          "E_NO_MATERIALIZED_L2",
+          `L2 条目 ${entry.itemId} 文件字节数为 0：${entry.filePath}`,
+        );
+      }
+      if (!entry.evidenceBearing || PLACEHOLDER_ONLY_RE.test(bodyText)) {
+        level2.unchecked -= 1;
+        level2.failed += 1;
+        throw new DsccError(
+          "E_NO_MATERIALIZED_L2",
+          `L2 条目 ${entry.itemId} 不具备真实证据正文（禁止以加密占位符或空模板充数）`,
+          { details: { itemId: entry.itemId, evidenceBearing: entry.evidenceBearing } },
+        );
+      }
+      const actualDigest = sha256Digest(bodyText);
+      if (actualDigest !== entry.contentDigest) {
+        level2.unchecked -= 1;
+        level2.failed += 1;
+        throw new DsccError(
+          "E_DIGEST_MISMATCH",
+          `L2 条目 ${entry.itemId} 内容摘要不一致：manifest=${entry.contentDigest}，磁盘=${actualDigest}`,
+          { details: { itemId: entry.itemId, expected: entry.contentDigest, actual: actualDigest } },
+        );
+      }
+
+      itemFiles.set(entry.filePath, bodyText);
+      verifiedItemRelPaths.add(entry.filePath);
+      verifiedBodies += 1;
+      level2.unchecked -= 1;
+      level2.verified += 1;
+    }
+
+    const groupFiles = new Map<string, string>();
+    const readItemRefRe = /Read\("(items\/[^"]+)"\)/g;
+    for (const grp of manifest.groupIndex) {
+      if (!grp.filePath || !grp.filePath.startsWith("groups/")) {
+        throw new DsccError(
+          "E_DANGLING_REFERENCE",
+          `过程组 ${grp.groupId} 的 filePath 非法：${String(grp.filePath)}`,
+        );
+      }
+      const grpAbsPath = resolveSafeInsideRoot(rootRealPath, grp.filePath);
+      if (!grpAbsPath) {
+        throw new DsccError(
+          "E_DANGLING_REFERENCE",
+          `过程组 ${grp.groupId} 文件缺失或越界：${grp.filePath}`,
+        );
+      }
+      const grpMd = fs.readFileSync(grpAbsPath, "utf8");
+      groupFiles.set(grp.filePath, grpMd);
+
+      readItemRefRe.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = readItemRefRe.exec(grpMd)) !== null) {
+        const refRel = match[1]!;
+        if (!verifiedItemRelPaths.has(refRel)) {
+          throw new DsccError(
+            "E_DANGLING_REFERENCE",
+            `过程组 ${grp.filePath} 包含悬空 L2 引用 Read("${refRel}")`,
+            { details: { groupFile: grp.filePath, referencedItem: refRel } },
+          );
+        }
+      }
+    }
+
+    // 复核受保护信号落盘可达性（旧版无 protectedSignals 字段的 v2.0 包兼容跳过）
+    if (manifest.protectedSignals) {
+      const intentObj =
+        typeof parsedIntent === "object" && parsedIntent !== null && !Array.isArray(parsedIntent)
+          ? (parsedIntent as { signals?: unknown })
+          : null;
+      const rawSignals = Array.isArray(intentObj?.signals)
+        ? (intentObj.signals as StrictIntentEvidenceSignal[])
+        : [];
+      const signalById = new Map<string, StrictIntentEvidenceSignal>();
+      for (const sig of rawSignals) {
+        if (sig && typeof sig.signalId === "string") {
+          signalById.set(sig.signalId, sig);
+        }
+      }
+
+      const missingIds = manifest.protectedSignals.expectedSignalIds.filter(
+        (id) => !signalById.has(id),
+      );
+      if (missingIds.length > 0) {
+        throw new DsccError(
+          "E_PROTECTED_EVENT_LOST",
+          `落盘 01-intent-evidence.json 丢失 ${missingIds.length} 条受保护人类信号`,
+          { details: { missingSignalIds: missingIds } },
+        );
+      }
+
+      const latestId = manifest.protectedSignals.latestProtectedSignalId;
+      if (latestId !== null) {
+        const latestSig = signalById.get(latestId);
+        if (!latestSig || !isProtectedSignalReachableInLevel0(latestSig, condensedContent)) {
+          throw new DsccError(
+            "E_PROTECTED_EVENT_LOST",
+            `落盘 00-condensed-context.md 未能保留最新受保护人类信号 (${latestId})`,
+            { details: { latestProtectedSignalId: latestId } },
+          );
+        }
+      }
+    }
+
+    assertPublishable(
+      manifest.stats?.rawTotalBytes ?? 0,
+      manifest.stats?.rawLineCount ?? 0,
+      manifest.stats?.semanticRecordCount ?? 0,
+      {
+        level2ItemCount: manifest.stats?.level2ItemCount ?? 0,
+        omittedLevel2ItemCount: manifest.stats?.omittedLevel2ItemCount ?? 0,
+      },
+      manifest.itemIndex.length,
+      verifiedBodies,
+    );
+
+    if (manifest.verifiedLevel2BodyCount !== verifiedBodies) {
+      throw new DsccError(
+        "E_BODY_COUNT_MISMATCH",
+        `manifest.verifiedLevel2BodyCount (${manifest.verifiedLevel2BodyCount}) 与实测已验证 L2 数量 (${verifiedBodies}) 不一致`,
+      );
+    }
+
+    const recomputedRoot = computeBundleRootDigest({
+      manifestCore: extractManifestCoreForRootDigest(manifest),
+      condensedContent,
+      intentJson,
+      groupFiles,
+      itemFiles,
+    });
+    if (recomputedRoot !== manifest.bundleRootDigest) {
+      throw new DsccError(
+        "E_DIGEST_MISMATCH",
+        `bundleRootDigest 校验失败：manifest=${manifest.bundleRootDigest}，重算=${recomputedRoot}`,
+        { details: { expected: manifest.bundleRootDigest, actual: recomputedRoot } },
+      );
+    }
+
+    return {
+      ok: true,
+      report: {
+        ok: true,
+        schemaVersion: "2.0",
+        bundleDir: rootRealPath,
+        harness: manifest.harness,
+        dialect: manifest.dialect,
+        parserVersion: manifest.parserVersion,
+        sourceDigest: manifest.sourceDigest,
+        bundleRootDigest: manifest.bundleRootDigest,
+        verifiedLevel2BodyCount: verifiedBodies,
+        omittedLevel2ItemCount: manifest.stats.omittedLevel2ItemCount,
+        groupCount: manifest.groupIndex.length,
+        unresolvedConflictCount: unresolvedConflicts.length,
+      },
+      level2,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err,
+      level2,
+    };
+  }
+}
+
+/**
  * 强校验已落盘的分层上下文包（v2.0）：
  * - 拒绝旧版 v1（含历史 235 个空包）→ E_LEGACY_CACHE_REJECTED (exit 4)；
  * - 拒绝未知协议 → E_UNKNOWN_DIALECT (exit 3)；
  * - 拒绝未解决双源冲突 → E_UNRESOLVED_SOURCE_CONFLICT (exit 5)；
- * - 逐文件验证磁盘存在、非空、SHA-256 摘要、evidenceBearing、无悬空 Read 指针；
+ * - 逐文件验证磁盘存在、非空、SHA-256 摘要、evidenceBearing、无悬空 Read 指针、受保护信号可达性；
  * - 执行 assertPublishable 与 bundleRootDigest 完整性校验。
  */
 export function verifyProgressiveContextBundle(
   bundleDir: string,
   options?: VerifyBundleOptions,
 ): BundleVerificationReport {
-  const resolvedRoot = path.resolve(bundleDir);
-  if (!fs.existsSync(resolvedRoot)) {
-    throw new DsccError("E_INVALID_MANIFEST", `分层包目录不存在：${resolvedRoot}`, {
-      details: { bundleDir: resolvedRoot },
-    });
+  const outcome = tryVerifyProgressiveContextBundle(bundleDir, options);
+  if (!outcome.ok) {
+    throw outcome.error;
   }
-  const rootRealPath = fs.realpathSync(resolvedRoot);
-  const manifestPath = path.join(rootRealPath, "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new DsccError("E_INVALID_MANIFEST", `找不到 manifest.json：${manifestPath}`, {
-      details: { bundleDir: rootRealPath },
-    });
-  }
-
-  let parsedRaw: unknown;
-  try {
-    parsedRaw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  } catch (err) {
-    throw new DsccError(
-      "E_INVALID_MANIFEST",
-      `manifest.json JSON 解析失败：${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
-    );
-  }
-
-  if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
-    throw new DsccError("E_INVALID_MANIFEST", "manifest.json 顶层必须为 JSON 对象");
-  }
-  const rawObj = parsedRaw as Record<string, unknown>;
-
-  if (rawObj.schemaVersion !== "2.0") {
-    throw new DsccError(
-      "E_LEGACY_CACHE_REJECTED",
-      `拒绝非 v2.0 分层包（观测到 schemaVersion=${String(rawObj.schemaVersion)}），旧版 v1 缓存不可复用`,
-      { details: { schemaVersion: rawObj.schemaVersion, bundleDir: rootRealPath } },
-    );
-  }
-
-  const manifest = rawObj as unknown as ProgressiveContextBundleManifest;
-
-  if (!manifest.dialect || manifest.dialect === "unknown_dialect") {
-    throw new DsccError(
-      "E_UNKNOWN_DIALECT",
-      `manifest.dialect 为非法或未知方言：${String(manifest.dialect)}`,
-      { details: { dialect: manifest.dialect } },
-    );
-  }
-
-  if (
-    options?.expectedParserVersion &&
-    manifest.parserVersion !== options.expectedParserVersion
-  ) {
-    throw new DsccError(
-      "E_LEGACY_CACHE_REJECTED",
-      `parserVersion 不匹配：期望 ${options.expectedParserVersion}，实际 ${manifest.parserVersion}`,
-      {
-        details: {
-          expectedParserVersion: options.expectedParserVersion,
-          actualParserVersion: manifest.parserVersion,
-        },
-      },
-    );
-  }
-
-  if (
-    options?.expectedSourceDigest &&
-    manifest.sourceDigest !== options.expectedSourceDigest
-  ) {
-    throw new DsccError(
-      "E_DIGEST_MISMATCH",
-      `sourceDigest 不匹配：期望 ${options.expectedSourceDigest}，实际 ${manifest.sourceDigest}`,
-      {
-        details: {
-          expectedSourceDigest: options.expectedSourceDigest,
-          actualSourceDigest: manifest.sourceDigest,
-        },
-      },
-    );
-  }
-
-  const unresolvedConflicts = Array.isArray(manifest.unresolvedSourceConflicts)
-    ? manifest.unresolvedSourceConflicts.filter((c) => !c.resolved)
-    : [];
-  if (!options?.allowUnresolvedConflicts && unresolvedConflicts.length > 0) {
-    throw new DsccError(
-      "E_UNRESOLVED_SOURCE_CONFLICT",
-      `存在 ${unresolvedConflicts.length} 项未解决的来源冲突，拒绝通过发布校验`,
-      {
-        details: {
-          unresolvedConflictCount: unresolvedConflicts.length,
-          conflictIds: unresolvedConflicts.map((c) => c.conflictId),
-        },
-      },
-    );
-  }
-
-  if (
-    !manifest.files ||
-    typeof manifest.files.condensedContextPath !== "string" ||
-    typeof manifest.files.intentEvidencePath !== "string"
-  ) {
-    throw new DsccError("E_INVALID_MANIFEST", "manifest.files 缺少必需路径字段");
-  }
-
-  const condensedPath = resolveSafeInsideRoot(rootRealPath, manifest.files.condensedContextPath);
-  if (!condensedPath) {
-    throw new DsccError(
-      "E_DANGLING_REFERENCE",
-      `无法安全定位或读取 condensedContextPath：${manifest.files.condensedContextPath}`,
-    );
-  }
-  const condensedContent = fs.readFileSync(condensedPath, "utf8");
-  if (utf8ByteLength(condensedContent) <= 0) {
-    throw new DsccError("E_INVALID_MANIFEST", "00-condensed-context.md 内容为空");
-  }
-
-  const intentPath = resolveSafeInsideRoot(rootRealPath, manifest.files.intentEvidencePath);
-  if (!intentPath) {
-    throw new DsccError(
-      "E_DANGLING_REFERENCE",
-      `无法安全定位或读取 intentEvidencePath：${manifest.files.intentEvidencePath}`,
-    );
-  }
-  const intentJson = fs.readFileSync(intentPath, "utf8");
-  try {
-    JSON.parse(intentJson);
-  } catch (err) {
-    throw new DsccError(
-      "E_INVALID_MANIFEST",
-      `01-intent-evidence.json 不是合法 JSON：${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
-    );
-  }
-
-  if (!Array.isArray(manifest.groupIndex) || !Array.isArray(manifest.itemIndex)) {
-    throw new DsccError("E_INVALID_MANIFEST", "manifest 缺少 groupIndex 或 itemIndex 数组");
-  }
-
-  const itemFiles = new Map<string, string>();
-  const verifiedItemRelPaths = new Set<string>();
-  let verifiedBodies = 0;
-
-  for (const entry of manifest.itemIndex) {
-    if (entry.omittedDueToBundleBudget) {
-      if (entry.filePath !== null) {
-        throw new DsccError(
-          "E_INVALID_MANIFEST",
-          `已省略 L2 条目 ${entry.itemId} 的 filePath 必须为 null，实际为 ${String(entry.filePath)}`,
-        );
-      }
-      continue;
-    }
-
-    if (!entry.filePath || !entry.filePath.startsWith("items/")) {
-      throw new DsccError(
-        "E_DANGLING_REFERENCE",
-        `L2 条目 ${entry.itemId} 的 filePath 非法或缺失：${String(entry.filePath)}`,
-      );
-    }
-    const itemAbsPath = resolveSafeInsideRoot(rootRealPath, entry.filePath);
-    if (!itemAbsPath) {
-      throw new DsccError(
-        "E_DANGLING_REFERENCE",
-        `L2 条目 ${entry.itemId} 指向的文件不存在或越界：${entry.filePath}`,
-      );
-    }
-    const bodyText = fs.readFileSync(itemAbsPath, "utf8");
-    const bodyBytes = utf8ByteLength(bodyText);
-    if (bodyBytes <= 0) {
-      throw new DsccError(
-        "E_NO_MATERIALIZED_L2",
-        `L2 条目 ${entry.itemId} 文件字节数为 0：${entry.filePath}`,
-      );
-    }
-    if (!entry.evidenceBearing || PLACEHOLDER_ONLY_RE.test(bodyText)) {
-      throw new DsccError(
-        "E_NO_MATERIALIZED_L2",
-        `L2 条目 ${entry.itemId} 不具备真实证据正文（禁止以加密占位符或空模板充数）`,
-        { details: { itemId: entry.itemId, evidenceBearing: entry.evidenceBearing } },
-      );
-    }
-    const actualDigest = sha256Digest(bodyText);
-    if (actualDigest !== entry.contentDigest) {
-      throw new DsccError(
-        "E_DIGEST_MISMATCH",
-        `L2 条目 ${entry.itemId} 内容摘要不一致：manifest=${entry.contentDigest}，磁盘=${actualDigest}`,
-        { details: { itemId: entry.itemId, expected: entry.contentDigest, actual: actualDigest } },
-      );
-    }
-
-    itemFiles.set(entry.filePath, bodyText);
-    verifiedItemRelPaths.add(entry.filePath);
-    verifiedBodies += 1;
-  }
-
-  const groupFiles = new Map<string, string>();
-  const readItemRefRe = /Read\("(items\/[^"]+)"\)/g;
-  for (const grp of manifest.groupIndex) {
-    if (!grp.filePath || !grp.filePath.startsWith("groups/")) {
-      throw new DsccError(
-        "E_DANGLING_REFERENCE",
-        `过程组 ${grp.groupId} 的 filePath 非法：${String(grp.filePath)}`,
-      );
-    }
-    const grpAbsPath = resolveSafeInsideRoot(rootRealPath, grp.filePath);
-    if (!grpAbsPath) {
-      throw new DsccError(
-        "E_DANGLING_REFERENCE",
-        `过程组 ${grp.groupId} 文件缺失或越界：${grp.filePath}`,
-      );
-    }
-    const grpMd = fs.readFileSync(grpAbsPath, "utf8");
-    groupFiles.set(grp.filePath, grpMd);
-
-    readItemRefRe.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = readItemRefRe.exec(grpMd)) !== null) {
-      const refRel = match[1]!;
-      if (!verifiedItemRelPaths.has(refRel)) {
-        throw new DsccError(
-          "E_DANGLING_REFERENCE",
-          `过程组 ${grp.filePath} 包含悬空 L2 引用 Read("${refRel}")`,
-          { details: { groupFile: grp.filePath, referencedItem: refRel } },
-        );
-      }
-    }
-  }
-
-  assertPublishable(
-    manifest.stats?.rawTotalBytes ?? 0,
-    manifest.stats?.rawLineCount ?? 0,
-    manifest.stats?.semanticRecordCount ?? 0,
-    {
-      level2ItemCount: manifest.stats?.level2ItemCount ?? 0,
-      omittedLevel2ItemCount: manifest.stats?.omittedLevel2ItemCount ?? 0,
-    },
-    manifest.itemIndex.length,
-    verifiedBodies,
-  );
-
-  if (manifest.verifiedLevel2BodyCount !== verifiedBodies) {
-    throw new DsccError(
-      "E_BODY_COUNT_MISMATCH",
-      `manifest.verifiedLevel2BodyCount (${manifest.verifiedLevel2BodyCount}) 与实测已验证 L2 数量 (${verifiedBodies}) 不一致`,
-    );
-  }
-
-  const recomputedRoot = computeBundleRootDigest({
-    manifestCore: extractManifestCoreForRootDigest(manifest),
-    condensedContent,
-    intentJson,
-    groupFiles,
-    itemFiles,
-  });
-  if (recomputedRoot !== manifest.bundleRootDigest) {
-    throw new DsccError(
-      "E_DIGEST_MISMATCH",
-      `bundleRootDigest 校验失败：manifest=${manifest.bundleRootDigest}，重算=${recomputedRoot}`,
-      { details: { expected: manifest.bundleRootDigest, actual: recomputedRoot } },
-    );
-  }
-
-  return {
-    ok: true,
-    schemaVersion: "2.0",
-    bundleDir: rootRealPath,
-    harness: manifest.harness,
-    dialect: manifest.dialect,
-    parserVersion: manifest.parserVersion,
-    sourceDigest: manifest.sourceDigest,
-    bundleRootDigest: manifest.bundleRootDigest,
-    verifiedLevel2BodyCount: verifiedBodies,
-    omittedLevel2ItemCount: manifest.stats.omittedLevel2ItemCount,
-    groupCount: manifest.groupIndex.length,
-    unresolvedConflictCount: unresolvedConflicts.length,
-  };
+  return outcome.report;
 }
 
 /**
