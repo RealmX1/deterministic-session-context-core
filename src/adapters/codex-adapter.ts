@@ -22,14 +22,20 @@ import type {
   TranscriptDialect,
 } from "../core/schema.ts";
 import {
+  CODEX_KNOWN_EVENT_METADATA_TYPES,
+  CODEX_KNOWN_RESPONSE_ITEM_META_TYPES,
+} from "./known-record-types.ts";
+import {
   asString,
   asTimestampIso,
   buildParsedLineIndex,
+  claimRawLineAsMetadata,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  markRawLineUnrecognized,
   matchOptionLabelsFromAnswerText,
   parseRawJsonlLines,
   spanFromLines,
@@ -508,24 +514,30 @@ export function parseCodexExecJsonTranscript(
 
     if (type === "thread.started") {
       sessionId = asString(val.thread_id) ?? sessionId;
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "codex_exec_thread_started";
-      rawRec.dispositionDetail = "Codex exec-json 线程启动元数据";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "codex_exec_thread_started",
+        detail: "Codex exec-json 线程启动元数据",
+      });
       continue;
     }
 
     if (type === "turn.started") {
       turnOrdinal += 1;
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "codex_exec_turn_started";
-      rawRec.dispositionDetail = `Codex exec-json 第 ${turnOrdinal} 轮开始`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "codex_exec_turn_started",
+        detail: `Codex exec-json 第 ${turnOrdinal} 轮开始`,
+      });
       continue;
     }
 
     if (type === "turn.completed") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "codex_exec_turn_completed";
-      rawRec.dispositionDetail = "Codex exec-json 轮次完成及用量汇总";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "codex_exec_turn_completed",
+        detail: "Codex exec-json 轮次完成及用量汇总",
+      });
       continue;
     }
 
@@ -572,8 +584,12 @@ export function parseCodexExecJsonTranscript(
           rawItem: item,
           completed: false,
         });
-        rawRec.dispositionReason = `codex_exec_item_started:${itemType}`;
-        rawRec.dispositionDetail = `Codex exec-json 开始项 (${itemType}: ${itemId})`;
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "codex_exec_item_started",
+          upstreamValue: itemType,
+          detail: `Codex exec-json 开始项 (${itemType}: ${itemId})`,
+        });
         continue;
       }
 
@@ -705,8 +721,11 @@ export function parseCodexExecJsonTranscript(
       continue;
     }
 
-    rawRec.disposition = "removed_noise_or_meta";
-    rawRec.dispositionReason = `codex_exec_unmapped:${type}`;
+    markRawLineUnrecognized(
+      rawRec,
+      type,
+      `未识别的 Codex exec-json 记录类型 (${type})`,
+    );
   }
 
   // 未闭合的 item.started 不得默认为通过，标为 running / hasError=true
@@ -947,16 +966,20 @@ export function parseCodexTranscript(
     const locator = `line-${line.lineNumber}`;
 
     if (outerType === "session_meta" || outerType === "turn_context") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `codex_${outerType}`;
-      rawRec.dispositionDetail = `Codex 会话/轮次元数据 (${outerType})`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: outerType === "session_meta" ? "codex_session_meta" : "codex_turn_context",
+        detail: `Codex 会话/轮次元数据 (${outerType})`,
+      });
       continue;
     }
 
     if (outerType === "compacted") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "codex_compaction_boundary";
-      rawRec.dispositionDetail = "Codex 上下文压缩边界记录";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "codex_compaction_boundary",
+        detail: "Codex 上下文压缩边界记录",
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
@@ -975,9 +998,11 @@ export function parseCodexTranscript(
       if (payloadType === "user_message") {
         const msg = asString(payload.message) ?? "";
         if (!isRealCodexUserText(msg)) {
-          rawRec.disposition = "removed_noise_or_meta";
-          rawRec.dispositionReason = "codex_non_real_user_event";
-          rawRec.dispositionDetail = "Codex 环境/系统注入型 user_message";
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode: "codex_non_real_user_event",
+            detail: "Codex 环境/系统注入型 user_message",
+          });
           continue;
         }
         const unwrapped = splitKanbanWorkspacePreamble(msg);
@@ -1009,16 +1034,22 @@ export function parseCodexTranscript(
       if (payloadType === "agent_message") {
         const msg = (asString(payload.message) ?? "").trim();
         if (!msg) {
-          rawRec.dispositionReason = "codex_empty_agent_message";
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode: "codex_empty_agent_message",
+            detail: "Codex agent_message 正文为空",
+          });
           continue;
         }
         const key = normalizePromptExactCaseForEnvelopeDedup(msg);
         const quota = responseAssistantQuota.get(key) ?? 0;
         if (quota > 0) {
           responseAssistantQuota.set(key, quota - 1);
-          rawRec.disposition = "removed_duplicate_envelope";
-          rawRec.dispositionReason = "codex_duplicate_agent_message_envelope";
-          rawRec.dispositionDetail = "与带原生 phase 的 response_item:assistant 正文重复，保留后者";
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_duplicate_envelope",
+            reasonCode: "codex_duplicate_agent_message_envelope",
+            detail: "与带原生 phase 的 response_item:assistant 正文重复，保留后者",
+          });
           draftItems.push({
             kind: "system_event",
             timestampIso: ts,
@@ -1118,8 +1149,11 @@ export function parseCodexTranscript(
               parent.toolStepDraft.rawLineNumbers,
               parent.callId,
             );
-            rawRec.dispositionReason = "codex_command_execution_child";
-            rawRec.dispositionDetail = `Codex 一等 CommandExecution (${execId}, status=${execStatus}, exit_code=${exitCode ?? "null"}) 归属父调用 ${parent.callId}`;
+            claimRawLineAsMetadata(rawRec, {
+              disposition: "removed_noise_or_meta",
+              reasonCode: "codex_command_execution_child",
+              detail: `Codex 一等 CommandExecution (${execId}, status=${execStatus}, exit_code=${exitCode ?? "null"}) 归属父调用 ${parent.callId}`,
+            });
           } else {
             const aggOut = asString(item.aggregated_output) ?? "";
             draftItems.push({
@@ -1158,9 +1192,11 @@ export function parseCodexTranscript(
             const quota = itemCompletedAssistantQuota.get(key) ?? 0;
             if (quota > 0) {
               itemCompletedAssistantQuota.set(key, quota - 1);
-              rawRec.disposition = "removed_duplicate_envelope";
-              rawRec.dispositionReason = "codex_duplicate_item_completed_agent_message";
-              rawRec.dispositionDetail = "与 response_item:message 重复的 item_completed(AgentMessage)，按次抵消";
+              claimRawLineAsMetadata(rawRec, {
+                disposition: "removed_duplicate_envelope",
+                reasonCode: "codex_duplicate_item_completed_agent_message",
+                detail: "与 response_item:message 重复的 item_completed(AgentMessage)，按次抵消",
+              });
               continue;
             }
             const look = lookaheadNextToolNames(i);
@@ -1179,9 +1215,20 @@ export function parseCodexTranscript(
         }
       }
 
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `codex_event_metadata:${payloadType ?? "unknown"}`;
-      rawRec.dispositionDetail = `Codex 事件流元记录 (${payloadType ?? "unknown"})`;
+      if (payloadType && CODEX_KNOWN_EVENT_METADATA_TYPES.has(payloadType)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "codex_event_metadata",
+          upstreamValue: payloadType,
+          detail: `Codex 事件流元记录 (${payloadType})`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          payloadType ?? "unknown",
+          `未在 Codex event_msg 已知白名单中的事件类型 (${payloadType ?? "unknown"})`,
+        );
+      }
       continue;
     }
 
@@ -1194,18 +1241,25 @@ export function parseCodexTranscript(
           .filter(Boolean);
 
         if (role === "developer" || role === "system") {
-          rawRec.disposition = "removed_noise_or_meta";
-          rawRec.dispositionReason = `codex_${role}_instruction_envelope`;
-          rawRec.dispositionDetail = `Codex ${role} 系统/开发者指令上下文`;
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode:
+              role === "developer"
+                ? "codex_developer_instruction_envelope"
+                : "codex_system_instruction_envelope",
+            detail: `Codex ${role} 系统/开发者指令上下文`,
+          });
           continue;
         }
 
         if (role === "user") {
           const realBlocks = textParts.filter((t) => isRealCodexUserText(t)).map((t) => t.trim());
           if (realBlocks.length === 0) {
-            rawRec.disposition = "removed_noise_or_meta";
-            rawRec.dispositionReason = "codex_environment_context_injection";
-            rawRec.dispositionDetail = "Codex 环境注入（AGENTS.md / environment_context / user_instructions）";
+            claimRawLineAsMetadata(rawRec, {
+              disposition: "removed_noise_or_meta",
+              reasonCode: "codex_environment_context_injection",
+              detail: "Codex 环境注入（AGENTS.md / environment_context / user_instructions）",
+            });
             continue;
           }
           const combined = realBlocks.join("\n\n");
@@ -1213,9 +1267,11 @@ export function parseCodexTranscript(
           const quota = eventUserMsgQuota.get(key) ?? 0;
           if (quota > 0) {
             eventUserMsgQuota.set(key, quota - 1);
-            rawRec.disposition = "removed_duplicate_envelope";
-            rawRec.dispositionReason = "codex_duplicate_user_response_item_echo";
-            rawRec.dispositionDetail = "与 event_msg:user_message 重复的回显 envelope，按次抵消";
+            claimRawLineAsMetadata(rawRec, {
+              disposition: "removed_duplicate_envelope",
+              reasonCode: "codex_duplicate_user_response_item_echo",
+              detail: "与 event_msg:user_message 重复的回显 envelope，按次抵消",
+            });
             draftItems.push({
               kind: "system_event",
               timestampIso: ts,
@@ -1258,7 +1314,11 @@ export function parseCodexTranscript(
         if (role === "assistant") {
           const text = textParts.join("\n\n").trim();
           if (!text) {
-            rawRec.dispositionReason = "codex_empty_assistant_response";
+            claimRawLineAsMetadata(rawRec, {
+              disposition: "removed_noise_or_meta",
+              reasonCode: "codex_empty_assistant_response",
+              detail: "Codex assistant response_item 正文为空",
+            });
             continue;
           }
           const nativePhase = asString(payload.phase);
@@ -1513,14 +1573,28 @@ export function parseCodexTranscript(
         continue;
       }
 
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `codex_response_item_meta:${payloadType ?? "unknown"}`;
-      rawRec.dispositionDetail = `Codex response_item 元信息 (${payloadType ?? "unknown"})`;
+      if (payloadType && CODEX_KNOWN_RESPONSE_ITEM_META_TYPES.has(payloadType)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "codex_response_item_meta",
+          upstreamValue: payloadType,
+          detail: `Codex response_item 元信息 (${payloadType})`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          payloadType ?? "unknown",
+          `未在 Codex response_item 已知白名单中的类型 (${payloadType ?? "unknown"})`,
+        );
+      }
       continue;
     }
 
-    rawRec.disposition = "removed_noise_or_meta";
-    rawRec.dispositionReason = `codex_unmapped_record:${outerType}`;
+    markRawLineUnrecognized(
+      rawRec,
+      outerType,
+      `未识别的 Codex rollout 顶层记录类型 (${outerType})`,
+    );
   }
 
   // 补发无输出的 request_user_input

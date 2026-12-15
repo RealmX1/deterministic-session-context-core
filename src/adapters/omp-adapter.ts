@@ -9,15 +9,18 @@ import {
   parseProgrammaticPromptInjectionProvenanceBlock,
 } from "../core/redaction-and-noise.ts";
 import type { RawJsonlLineRecord } from "../core/schema.ts";
+import { OMP_KNOWN_TOP_LEVEL_META_TYPES } from "./known-record-types.ts";
 import {
   asString,
   asTimestampIso,
   buildParsedLineIndex,
+  claimRawLineAsMetadata,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  markRawLineUnrecognized,
   parseRawJsonlLines,
   spanFromLines,
   splitKanbanWorkspacePreamble,
@@ -94,17 +97,21 @@ export function parseOmpTranscript(
     if (type === "session") {
       sessionId = sessionId ?? asString(val.id);
       cwd = cwd ?? asString(val.cwd);
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "omp_session_header";
-      rawRec.dispositionDetail = "OMP/Pi 会话头元数据";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "omp_session_header",
+        detail: "OMP/Pi 会话头元数据",
+      });
       continue;
     }
 
     if (type === "model_change") {
       modelId = asString(val.modelId) ?? modelId;
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "omp_model_change";
-      rawRec.dispositionDetail = `切换模型为 ${asString(val.modelId) ?? "unknown"}`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "omp_model_change",
+        detail: `切换模型为 ${asString(val.modelId) ?? "unknown"}`,
+      });
       continue;
     }
 
@@ -114,11 +121,20 @@ export function parseOmpTranscript(
       type === "custom_message"
     ) {
       const customType = asString(val.customType);
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = customType ? `omp_custom:${customType}` : `omp_${type}`;
-      rawRec.dispositionDetail = customType
-        ? `OMP/Pi 扩展钩子/自定义上下文 (${customType})`
-        : `OMP/Pi 控制记录 (${type})`;
+      const reasonCode =
+        type === "thinking_level_change"
+          ? "omp_thinking_level_change"
+          : type === "custom_message"
+            ? "omp_custom_message"
+            : "omp_custom";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode,
+        upstreamValue: customType ?? undefined,
+        detail: customType
+          ? `OMP/Pi 扩展钩子/自定义上下文 (${customType})`
+          : `OMP/Pi 控制记录 (${type})`,
+      });
       if (type === "custom_message") {
         const text = extractOmpContentText(val.content);
         draftItems.push({
@@ -137,22 +153,41 @@ export function parseOmpTranscript(
     }
 
     if (type !== "message") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `omp_metadata:${type}`;
+      if (OMP_KNOWN_TOP_LEVEL_META_TYPES.has(type)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "omp_metadata",
+          upstreamValue: type,
+          detail: `OMP/Pi 已知元数据记录 (${type})`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          type,
+          `未在 OMP/Pi 已知白名单中的顶层记录类型 (${type})`,
+        );
+      }
       continue;
     }
 
     const msg = isRecord(val.message) ? val.message : null;
     if (!msg) {
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "omp_empty_message_payload",
+        detail: "OMP/Pi message 记录缺少负载",
+      });
       continue;
     }
     const role = asString(msg.role) ?? "unknown";
     const msgTs = ts ?? asTimestampIso(msg.timestamp);
 
     if (role === "system") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "omp_system_prompt";
-      rawRec.dispositionDetail = "OMP/Pi 系统提示词段落";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "omp_system_prompt",
+        detail: "OMP/Pi 系统提示词段落",
+      });
       continue;
     }
 
@@ -165,13 +200,16 @@ export function parseOmpTranscript(
       const declared = parseProgrammaticPromptInjectionProvenanceBlock(text);
 
       if (isSynthetic || isNonUserAttr || (!declared && !isRealUserPrompt(text))) {
-        rawRec.disposition = "removed_noise_or_meta";
-        rawRec.dispositionReason = isSynthetic
-          ? "omp_synthetic_user_message"
-          : isNonUserAttr
-            ? `omp_non_user_attribution:${attribution}`
-            : "omp_non_real_user_prompt";
-        rawRec.dispositionDetail = "合成或非人类归因的用户通道消息";
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: isSynthetic
+            ? "omp_synthetic_user_message"
+            : isNonUserAttr
+              ? "omp_non_user_attribution"
+              : "omp_non_real_user_prompt",
+          upstreamValue: !isSynthetic && isNonUserAttr ? (attribution ?? undefined) : undefined,
+          detail: "合成或非人类归因的用户通道消息",
+        });
         draftItems.push({
           kind: "system_event",
           timestampIso: msgTs,
@@ -340,8 +378,7 @@ export function parseOmpTranscript(
       continue;
     }
 
-    rawRec.disposition = "removed_noise_or_meta";
-    rawRec.dispositionReason = `omp_unmapped_role:${role}`;
+    markRawLineUnrecognized(rawRec, role, `未映射的 OMP/Pi 消息角色 (${role})`);
   }
 
   draftItems.sort((a, b) => a.sourceSpan.startLine - b.sourceSpan.startLine);

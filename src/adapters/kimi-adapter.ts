@@ -11,14 +11,22 @@ import {
 } from "../core/redaction-and-noise.ts";
 import type { RawJsonlLineRecord } from "../core/schema.ts";
 import {
+  KIMI_KNOWN_APPEND_MESSAGE_META_ROLES,
+  KIMI_KNOWN_CONTENT_PART_TYPES,
+  KIMI_KNOWN_LOOP_LIFECYCLE_EVENTS,
+  KIMI_KNOWN_TOP_LEVEL_META_TYPES,
+} from "./known-record-types.ts";
+import {
   asString,
   asTimestampIso,
   buildParsedLineIndex,
+  claimRawLineAsMetadata,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  markRawLineUnrecognized,
   parseRawJsonlLines,
   spanFromLines,
   splitKanbanWorkspacePreamble,
@@ -32,7 +40,7 @@ import type {
   AdapterParseOutput,
 } from "./types.ts";
 
-function extractKimiPartsText(parts: unknown): string {
+function extractKimiPartsText(parts: unknown, rawRec?: RawJsonlLineRecord): string {
   if (typeof parts === "string") {
     return parts;
   }
@@ -41,8 +49,12 @@ function extractKimiPartsText(parts: unknown): string {
   }
   const texts: string[] = [];
   for (const part of parts) {
-    if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+    if (!isRecord(part)) continue;
+    const pType = asString(part.type);
+    if (pType === "text" && typeof part.text === "string") {
       texts.push(part.text);
+    } else if (rawRec && (!pType || !KIMI_KNOWN_CONTENT_PART_TYPES.has(pType))) {
+      rawRec.unrecognizedContentBlocks += 1;
     }
   }
   return texts.join("\n").trim();
@@ -131,9 +143,12 @@ export function parseKimiTranscript(
     const locator = `line-${line.lineNumber}`;
 
     if (agentId && agentId !== "main") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `kimi_non_main_agent:${agentId}`;
-      rawRec.dispositionDetail = `Kimi 子代理 (${agentId}) 事件，过滤仅保留 main`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "kimi_non_main_agent",
+        upstreamValue: agentId,
+        detail: `Kimi 子代理 (${agentId}) 事件，过滤仅保留 main`,
+      });
       continue;
     }
 
@@ -141,16 +156,22 @@ export function parseKimiTranscript(
       modelId = modelId ?? asString(val.modelAlias);
       const env = isRecord(val.environmentDisclosure) ? val.environmentDisclosure : null;
       cwd = cwd ?? asString(env?.cwd);
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "kimi_profile_bind";
-      rawRec.dispositionDetail = "Kimi 会话模型与工作目录绑定元数据";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "kimi_profile_bind",
+        detail: "Kimi 会话模型与工作目录绑定元数据",
+      });
       continue;
     }
 
     if (type === "turn.prompt") {
-      const promptText = extractKimiPartsText(val.input);
+      const promptText = extractKimiPartsText(val.input, rawRec);
       if (!promptText) {
-        rawRec.dispositionReason = "kimi_empty_turn_prompt";
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "kimi_empty_turn_prompt",
+          detail: "Kimi turn.prompt 无有效文本内容",
+        });
         continue;
       }
       const key = normalizePromptExactCaseForEnvelopeDedup(promptText);
@@ -186,7 +207,7 @@ export function parseKimiTranscript(
     if (type === "context.append_message") {
       const msg = isRecord(val.message) ? val.message : null;
       const role = asString(msg?.role);
-      const text = extractKimiPartsText(msg?.content);
+      const text = extractKimiPartsText(msg?.content, rawRec);
       const origin = isRecord(msg?.origin) ? msg.origin : null;
       const originKind = asString(origin?.kind);
 
@@ -195,9 +216,11 @@ export function parseKimiTranscript(
         const quota = seenTurnPrompts.get(key) ?? 0;
         if (quota > 0) {
           seenTurnPrompts.set(key, quota - 1);
-          rawRec.disposition = "removed_duplicate_envelope";
-          rawRec.dispositionReason = "kimi_duplicate_user_append_message";
-          rawRec.dispositionDetail = "与 turn.prompt 重复的 context.append_message 用户回显";
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_duplicate_envelope",
+            reasonCode: "kimi_duplicate_user_append_message",
+            detail: "与 turn.prompt 重复的 context.append_message 用户回显",
+          });
           draftItems.push({
             kind: "system_event",
             timestampIso: ts,
@@ -217,9 +240,11 @@ export function parseKimiTranscript(
           (originKind && originKind !== "human" && originKind !== "user") ||
           (!declared && !isRealUserPrompt(text))
         ) {
-          rawRec.disposition = "removed_noise_or_meta";
-          rawRec.dispositionReason = "kimi_system_reminder_append_message";
-          rawRec.dispositionDetail = `Kimi 注入的提醒或非人类消息 (origin=${originKind ?? "system"})`;
+          claimRawLineAsMetadata(rawRec, {
+            disposition: "removed_noise_or_meta",
+            reasonCode: "kimi_system_reminder_append_message",
+            detail: `Kimi 注入的提醒或非人类消息 (origin=${originKind ?? "system"})`,
+          });
           draftItems.push({
             kind: "system_event",
             timestampIso: ts,
@@ -275,7 +300,27 @@ export function parseKimiTranscript(
         continue;
       }
 
-      rawRec.dispositionReason = `kimi_append_message:${role ?? "unknown"}`;
+      if (role && KIMI_KNOWN_APPEND_MESSAGE_META_ROLES.has(role)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "kimi_append_message_metadata",
+          upstreamValue: role,
+          detail: `Kimi context.append_message 元数据角色 (${role})`,
+        });
+      } else if (role === "assistant" && !text) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "kimi_append_message_metadata",
+          upstreamValue: "assistant_empty",
+          detail: "Kimi assistant context.append_message 无文本正文",
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          role ?? "unknown",
+          `未在 Kimi 已知白名单中的 append_message 角色 (${role ?? "unknown"})`,
+        );
+      }
       continue;
     }
 
@@ -309,6 +354,8 @@ export function parseKimiTranscript(
             buf.textChunks.push(txt);
             buf.textLines.push(line.lineNumber);
           }
+        } else if (part && (!partType || !KIMI_KNOWN_CONTENT_PART_TYPES.has(partType))) {
+          rawRec.unrecognizedContentBlocks += 1;
         }
         continue;
       }
@@ -378,15 +425,37 @@ export function parseKimiTranscript(
         continue;
       }
 
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `kimi_loop_lifecycle:${evType ?? "unknown"}`;
-      rawRec.dispositionDetail = `Kimi 循环边界元数据 (${evType ?? "unknown"})`;
+      if (evType && KIMI_KNOWN_LOOP_LIFECYCLE_EVENTS.has(evType)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "kimi_loop_lifecycle",
+          upstreamValue: evType,
+          detail: `Kimi 循环边界元数据 (${evType})`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          evType ?? "unknown",
+          `未在 Kimi 已知白名单中的循环事件 (${evType ?? "unknown"})`,
+        );
+      }
       continue;
     }
 
-    rawRec.disposition = "removed_noise_or_meta";
-    rawRec.dispositionReason = `kimi_metadata:${type}`;
-    rawRec.dispositionDetail = `Kimi 会话/用量元数据 (${type})`;
+    if (KIMI_KNOWN_TOP_LEVEL_META_TYPES.has(type)) {
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "kimi_metadata",
+        upstreamValue: type,
+        detail: `Kimi 会话/用量元数据 (${type})`,
+      });
+    } else {
+      markRawLineUnrecognized(
+        rawRec,
+        type,
+        `未在 Kimi 已知白名单中的顶层记录类型 (${type})`,
+      );
+    }
   }
 
   // 将每个 step 聚合的 think / text 吐出为规范化草稿

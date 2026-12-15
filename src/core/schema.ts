@@ -3,6 +3,13 @@
  * 全部采用 TypeScript erasable syntax，兼容 Node 24 直接执行与 tsc 构建。
  */
 
+import type {
+  DispositionReasonCode,
+  RawLineClassification,
+} from "./disposition-reason-codes.ts";
+
+export type { DispositionReasonCode, RawLineClassification };
+
 export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
 
 export const DSCC_PARSER_VERSION = "2.1.0";
@@ -192,9 +199,15 @@ export interface RawJsonlLineRecord {
   /** 原始记录摘要类型（如 user / assistant / PLANNER_RESPONSE / event_msg:user_message） */
   recordType: string;
   timestampIso: string | null;
+  /** 显式认领分类：初始 unclassified，解析失败 unparseable，挂语义项 mapped，白名单认领 known_metadata */
+  classification: RawLineClassification;
+  /** 封闭处置原因码（供统计与质量事实消费，不含上游原值） */
+  reasonCode: DispositionReasonCode;
+  /** 同一行内被跳过但未识别的内容块数量 */
+  unrecognizedContentBlocks: number;
   /** 最终在该会话缩略投影中的处置结果 */
   disposition: RawRecordDisposition;
-  /** 处置原因码 */
+  /** 展示用处置原因文本（可含上游原值，永不进入质量事实） */
   dispositionReason: string;
   /** 人类可读的中文处置说明 */
   dispositionDetail: string;

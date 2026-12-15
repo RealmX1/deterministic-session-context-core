@@ -16,14 +16,20 @@ import type {
   TranscriptDialect,
 } from "../core/schema.ts";
 import {
+  CLAUDE_KNOWN_CONTENT_BLOCK_TYPES,
+  CLAUDE_KNOWN_METADATA_RECORD_TYPES,
+} from "./known-record-types.ts";
+import {
   asString,
   asTimestampIso,
   buildParsedLineIndex,
+  claimRawLineAsMetadata,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  markRawLineUnrecognized,
   matchOptionLabelsFromAnswerText,
   parseRawJsonlLines,
   spanFromLines,
@@ -488,9 +494,11 @@ export function parseClaudeTranscript(
     const uuid = asString(val.uuid) ?? `line-${line.lineNumber}`;
 
     if (val.isSidechain === true) {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "claude_sidechain_subagent";
-      rawRec.dispositionDetail = "Claude Code 子代理 sidechain 记录，非主会话直接交互";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_sidechain_subagent",
+        detail: "Claude Code 子代理 sidechain 记录，非主会话直接交互",
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
@@ -506,9 +514,11 @@ export function parseClaudeTranscript(
     }
 
     if (val.isMeta === true) {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "claude_meta_record";
-      rawRec.dispositionDetail = "Claude Code isMeta=true 系统注入元消息";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_meta_record",
+        detail: "Claude Code isMeta=true 系统注入元消息",
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
@@ -525,9 +535,11 @@ export function parseClaudeTranscript(
 
     if (type === "system" && val.subtype === "init") {
       sawStreamJsonEnvelope = true;
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "claude_stream_json_init";
-      rawRec.dispositionDetail = "Claude Code stream-json 会话初始化元数据";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_stream_json_init",
+        detail: "Claude Code stream-json 会话初始化元数据",
+      });
       continue;
     }
 
@@ -561,11 +573,14 @@ export function parseClaudeTranscript(
             resultExcerpt: resultText.slice(0, 300),
           },
         });
-        rawRec.disposition = "removed_noise_or_meta";
-        rawRec.dispositionReason = `claude_harness_unavailable:${subcode}`;
-        rawRec.dispositionDetail = isAuthFailure
-          ? "Claude Code 认证失败（harness_unavailable / authentication_required），不可作为正常会话评分"
-          : `Claude Code stream-json 终态错误 (${subcode})`;
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "claude_harness_unavailable",
+          upstreamValue: subcode,
+          detail: isAuthFailure
+            ? "Claude Code 认证失败（harness_unavailable / authentication_required），不可作为正常会话评分"
+            : `Claude Code stream-json 终态错误 (${subcode})`,
+        });
         continue;
       }
 
@@ -589,22 +604,39 @@ export function parseClaudeTranscript(
         }
       }
 
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "claude_stream_json_result_envelope";
-      rawRec.dispositionDetail = "Claude Code stream-json 结果封装（正文已在前序消息记录）";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_stream_json_result_envelope",
+        detail: "Claude Code stream-json 结果封装（正文已在前序消息记录）",
+      });
       continue;
     }
 
     if (type !== "user" && type !== "assistant") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `claude_lifecycle_metadata:${type}`;
-      rawRec.dispositionDetail = `Claude Code 生命周期/状态记录 (${type})`;
+      if (CLAUDE_KNOWN_METADATA_RECORD_TYPES.has(type)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "claude_lifecycle_metadata",
+          upstreamValue: type,
+          detail: `Claude Code 生命周期/状态记录 (${type})`,
+        });
+      } else {
+        markRawLineUnrecognized(
+          rawRec,
+          type,
+          `未在 Claude 已知白名单中的上游记录类型 (${type})`,
+        );
+      }
       continue;
     }
 
     const message = isRecord(val.message) ? val.message : null;
     if (!message) {
-      rawRec.dispositionReason = "claude_missing_message_payload";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_missing_message_payload",
+        detail: "Claude 记录缺少 message 负载",
+      });
       continue;
     }
 
@@ -629,7 +661,11 @@ export function parseClaudeTranscript(
       }
 
       if (!Array.isArray(content)) {
-        rawRec.dispositionReason = "claude_empty_assistant_content";
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "claude_empty_assistant_content",
+          detail: "Claude assistant 记录内容为空",
+        });
         continue;
       }
 
@@ -708,6 +744,8 @@ export function parseClaudeTranscript(
           }
 
           pendingToolUses.set(toolUseId, pending);
+        } else if (!bType || !CLAUDE_KNOWN_CONTENT_BLOCK_TYPES.has(bType)) {
+          rawRec.unrecognizedContentBlocks += 1;
         }
       }
 
@@ -733,6 +771,15 @@ export function parseClaudeTranscript(
 
     // type === "user"
     const content = message.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!isRecord(block)) continue;
+        const bType = asString(block.type);
+        if (!bType || !CLAUDE_KNOWN_CONTENT_BLOCK_TYPES.has(bType)) {
+          rawRec.unrecognizedContentBlocks += 1;
+        }
+      }
+    }
     const toolResultBlocks = Array.isArray(content)
       ? content.filter((b): b is Record<string, unknown> => isRecord(b) && b.type === "tool_result")
       : [];
@@ -935,7 +982,11 @@ export function parseClaudeTranscript(
     // 普通用户消息
     const userText = extractUserTextFromClaudeRecord(val);
     if (!userText || !userText.trim()) {
-      rawRec.dispositionReason = "claude_empty_user_message";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_empty_user_message",
+        detail: "Claude user 记录无有效文本正文",
+      });
       continue;
     }
 
@@ -944,9 +995,12 @@ export function parseClaudeTranscript(
     const declared = parseProgrammaticPromptInjectionProvenanceBlock(userText);
 
     if (originKind && originKind !== "human") {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `claude_non_human_origin:${originKind}`;
-      rawRec.dispositionDetail = `origin.kind=${originKind}（非人类直接发送）`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_non_human_origin",
+        upstreamValue: originKind,
+        detail: `origin.kind=${originKind}（非人类直接发送）`,
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
@@ -962,9 +1016,11 @@ export function parseClaudeTranscript(
     }
 
     if (!declared && !isRealUserPrompt(userText)) {
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "claude_non_prompt_system_wrapper";
-      rawRec.dispositionDetail = "本地命令包裹、系统提醒或非真实用户意图前缀";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "claude_non_prompt_system_wrapper",
+        detail: "本地命令包裹、系统提醒或非真实用户意图前缀",
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,

@@ -10,6 +10,7 @@ import type {
   AdapterParseOutput,
 } from "../adapters/types.ts";
 import { sha256CanonicalJsonDigest, sha256Digest } from "./crypto-and-canonical-json.ts";
+import { resolveDispositionReasonCode } from "./disposition-reason-codes.ts";
 import { computeNullableRatio } from "./verification-guards.ts";
 import {
   detectNoiseFlagsForChannelText,
@@ -1017,6 +1018,7 @@ function updateRawLineDisposition(
   itemId?: string,
   groupId?: string | null,
   level2ItemId?: string | null,
+  isSemanticItem = true,
 ): void {
   if (itemId && !rawRec.canonicalItemIds.includes(itemId)) {
     rawRec.canonicalItemIds.push(itemId);
@@ -1027,8 +1029,17 @@ function updateRawLineDisposition(
   if (level2ItemId && !rawRec.level2ItemIds.includes(level2ItemId)) {
     rawRec.level2ItemIds.push(level2ItemId);
   }
+  if (isSemanticItem) {
+    rawRec.classification = "mapped";
+  } else if (rawRec.classification === "unclassified") {
+    rawRec.classification = "known_metadata";
+  }
   if (DISPOSITION_PRIORITY[disposition] >= DISPOSITION_PRIORITY[rawRec.disposition]) {
     rawRec.disposition = disposition;
+    rawRec.reasonCode = resolveDispositionReasonCode(
+      reason,
+      isSemanticItem ? "machine_authored_user_channel_noise" : rawRec.reasonCode,
+    );
     rawRec.dispositionReason = reason;
     rawRec.dispositionDetail = detail;
   }
@@ -1709,12 +1720,22 @@ export function buildSessionExtractionTrace(
     detail: string,
     groupId: string | null = null,
     level2ItemId: string | null = null,
+    isSemanticItem = true,
   ): void => {
     const lineNos = draftRawLineNumbersByCanonicalId.get(itemId) ?? [];
     for (const ln of lineNos) {
       const r = rawLineByNo.get(ln);
       if (r) {
-        updateRawLineDisposition(r, disposition, reason, detail, itemId, groupId, level2ItemId);
+        updateRawLineDisposition(
+          r,
+          disposition,
+          reason,
+          detail,
+          itemId,
+          groupId,
+          level2ItemId,
+          isSemanticItem,
+        );
       }
     }
   };
@@ -1749,6 +1770,9 @@ export function buildSessionExtractionTrace(
         item.isDuplicateEnvelope ? "removed_duplicate_envelope" : "removed_noise_or_meta",
         item.dispositionReason,
         item.summary,
+        null,
+        null,
+        false,
       );
       continue;
     }

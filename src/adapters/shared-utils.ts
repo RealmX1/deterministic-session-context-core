@@ -3,7 +3,12 @@
  */
 
 import { utf8ByteLength } from "../core/redaction-and-noise.ts";
-import type { RawJsonlLineRecord, SourceSpan, ToolKind } from "../core/schema.ts";
+import type {
+  DispositionReasonCode,
+  RawJsonlLineRecord,
+  SourceSpan,
+  ToolKind,
+} from "../core/schema.ts";
 import type { ParsedJsonlLine } from "./types.ts";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,12 +56,14 @@ export function parseRawJsonlLines(jsonlText: string): ParsedJsonlLine[] {
     if (trimmed.length > 0) {
       let parsed: Record<string, unknown> | null = null;
       let parseError = false;
+      let nonObjectJson = false;
       try {
         const obj = JSON.parse(trimmed) as unknown;
         if (isRecord(obj)) {
           parsed = obj;
         } else {
           parseError = true;
+          nonObjectJson = true;
         }
       } catch {
         parseError = true;
@@ -67,6 +74,7 @@ export function parseRawJsonlLines(jsonlText: string): ParsedJsonlLine[] {
         byteLength,
         rawLine: rawSegment,
         parseError,
+        nonObjectJson,
         value: parsed,
       });
     }
@@ -100,6 +108,10 @@ export function makeInitialRawLineRecord(
   timestampIso: string | null,
 ): RawJsonlLineRecord {
   const preview = line.rawLine.replace(/\s+/g, " ").slice(0, 260);
+  const parseReason: DispositionReasonCode = line.nonObjectJson
+    ? "non_object_json_line"
+    : "malformed_json_line";
+  const initialReason: DispositionReasonCode = line.parseError ? parseReason : "unmapped_record";
   return {
     lineNumber: line.lineNumber,
     byteOffset: line.byteOffset,
@@ -108,15 +120,51 @@ export function makeInitialRawLineRecord(
     parseError: line.parseError,
     recordType,
     timestampIso,
+    classification: line.parseError ? "unparseable" : "unclassified",
+    reasonCode: initialReason,
+    unrecognizedContentBlocks: 0,
     disposition: "removed_noise_or_meta",
-    dispositionReason: line.parseError ? "malformed_json_line" : "unmapped_metadata_record",
+    dispositionReason: initialReason,
     dispositionDetail: line.parseError
-      ? "JSON 解析失败（常见于 transcript 末尾半截行）"
-      : "未映射的宿主元数据或生命周期记录",
+      ? line.nonObjectJson
+        ? "合法 JSON 但顶层非对象（数组或标量）"
+        : "JSON 解析失败（常见于 transcript 末尾半截行）"
+      : "未认领的原始记录（尚未映射到语义项或已知元数据白名单）",
     canonicalItemIds: [],
     groupId: null,
     level2ItemIds: [],
   };
+}
+
+export function claimRawLineAsMetadata(
+  line: RawJsonlLineRecord,
+  claim: {
+    disposition: "removed_noise_or_meta" | "removed_duplicate_envelope";
+    reasonCode: DispositionReasonCode;
+    upstreamValue?: string;
+    detail: string;
+  },
+): void {
+  line.classification = "known_metadata";
+  line.disposition = claim.disposition;
+  line.reasonCode = claim.reasonCode;
+  line.dispositionReason = claim.upstreamValue
+    ? `${claim.reasonCode}:${claim.upstreamValue}`
+    : claim.reasonCode;
+  line.dispositionDetail = claim.detail;
+}
+
+export function markRawLineUnrecognized(
+  line: RawJsonlLineRecord,
+  upstreamValue: string | null,
+  detail?: string,
+): void {
+  line.classification = "unclassified";
+  line.disposition = "removed_noise_or_meta";
+  line.reasonCode = "unmapped_record";
+  line.dispositionReason = upstreamValue ? `unmapped_record:${upstreamValue}` : "unmapped_record";
+  line.dispositionDetail =
+    detail ?? `未识别的上游记录类型${upstreamValue ? ` (${upstreamValue})` : ""}`;
 }
 
 export function spanFromLines(

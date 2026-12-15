@@ -25,6 +25,7 @@ export interface ParsedJsonlLine {
   byteLength: number;
   rawLine: string;
   parseError: boolean;
+  nonObjectJson?: boolean;
   value: Record<string, unknown> | null;
 }
 

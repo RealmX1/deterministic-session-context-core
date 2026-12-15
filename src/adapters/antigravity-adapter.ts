@@ -24,11 +24,13 @@ import {
   asString,
   asTimestampIso,
   buildParsedLineIndex,
+  claimRawLineAsMetadata,
   classifyToolKind,
   extractTouchedFilesFromArgs,
   isDecisionToolName,
   isRecord,
   makeInitialRawLineRecord,
+  markRawLineUnrecognized,
   matchOptionLabelsFromAnswerText,
   parseRawJsonlLines,
   spanFromLines,
@@ -503,9 +505,11 @@ export function parseAntigravityStreamJsonTranscript(
           declaredTools = initObj.tools.filter((t): t is string => typeof t === "string");
         }
       }
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "antigravity_stream_init";
-      rawRec.dispositionDetail = "Antigravity stream-json 会话初始化元数据";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "antigravity_stream_init",
+        detail: "Antigravity stream-json 会话初始化元数据",
+      });
       continue;
     }
 
@@ -669,8 +673,12 @@ export function parseAntigravityStreamJsonTranscript(
         existing.state = state;
       }
 
-      rawRec.dispositionReason = `antigravity_stream_step_update:${stepType}:${state.toLowerCase()}`;
-      rawRec.dispositionDetail = `Antigravity stream-json step_update（step=${stepIndex}, type=${stepType}, state=${state}）`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "antigravity_stream_step_update",
+        upstreamValue: `${stepType}:${state.toLowerCase()}`,
+        detail: `Antigravity stream-json step_update（step=${stepIndex}, type=${stepType}, state=${state}）`,
+      });
       continue;
     }
 
@@ -704,15 +712,19 @@ export function parseAntigravityStreamJsonTranscript(
         });
       }
 
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "antigravity_stream_result";
-      rawRec.dispositionDetail = `Antigravity stream-json 终态汇总 (${status ?? "unknown"})`;
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "antigravity_stream_result",
+        detail: `Antigravity stream-json 终态汇总 (${status ?? "unknown"})`,
+      });
       continue;
     }
 
-    rawRec.disposition = "removed_noise_or_meta";
-    rawRec.dispositionReason = `antigravity_stream_unmapped:${ev || "unknown"}`;
-    rawRec.dispositionDetail = `Antigravity stream-json 未映射事件 (${ev || "unknown"})`;
+    markRawLineUnrecognized(
+      rawRec,
+      ev || "unknown",
+      `Antigravity stream-json 未映射事件 (${ev || "unknown"})`,
+    );
   }
 
   // 将状态机结算后的唯一逻辑步骤投影为规范化 DraftItems
@@ -1046,7 +1058,11 @@ export function parseAntigravityTranscript(
           rawLineNumbers: [line.lineNumber],
         });
       } else {
-        rawRec.dispositionReason = "antigravity_empty_user_input";
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "antigravity_empty_user_input",
+          detail: "Antigravity USER_INPUT 无有效任务正文",
+        });
       }
       continue;
     }
@@ -1152,9 +1168,12 @@ export function parseAntigravityTranscript(
           body || rawContent,
           errorText,
         );
-        rawRec.disposition = "removed_noise_or_meta";
-        rawRec.dispositionReason = `antigravity_generic_non_terminal:${rawStatus}`;
-        rawRec.dispositionDetail = `Antigravity 非终态 GENERIC 进度记录 (${rawStatus})，不消耗工具配对队列`;
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "antigravity_generic_non_terminal",
+          upstreamValue: rawStatus,
+          detail: `Antigravity 非终态 GENERIC 进度记录 (${rawStatus})，不消耗工具配对队列`,
+        });
         continue;
       }
 
@@ -1243,9 +1262,11 @@ export function parseAntigravityTranscript(
         continue;
       }
 
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = "antigravity_unpaired_generic_step";
-      rawRec.dispositionDetail = "未配对到前置 tool_call 的 GENERIC 记录";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode: "antigravity_unpaired_generic_step",
+        detail: "未配对到前置 tool_call 的 GENERIC 记录",
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
@@ -1264,21 +1285,29 @@ export function parseAntigravityTranscript(
 
     if (type === "CHECKPOINT" || type === "SYSTEM_MESSAGE" || type === "ERROR_MESSAGE") {
       const text = asString(val.content) ?? asString(val.error) ?? rawRec.rawPreview;
-      rawRec.disposition = "removed_noise_or_meta";
-      rawRec.dispositionReason = `antigravity_${type.toLowerCase()}`;
-      rawRec.dispositionDetail =
+      const reasonCode =
         type === "CHECKPOINT"
-          ? "Antigravity 会话压缩检查点（Compaction Checkpoint）"
+          ? "antigravity_checkpoint"
           : type === "ERROR_MESSAGE"
-            ? "Antigravity API/运行时错误事件"
-            : "Antigravity 系统注入通知消息";
+            ? "antigravity_error_message"
+            : "antigravity_system_message";
+      claimRawLineAsMetadata(rawRec, {
+        disposition: "removed_noise_or_meta",
+        reasonCode,
+        detail:
+          type === "CHECKPOINT"
+            ? "Antigravity 会话压缩检查点（Compaction Checkpoint）"
+            : type === "ERROR_MESSAGE"
+              ? "Antigravity API/运行时错误事件"
+              : "Antigravity 系统注入通知消息",
+      });
       draftItems.push({
         kind: "system_event",
         timestampIso: ts,
         systemKind: type.toLowerCase(),
         summary: `${type}: ${text.replace(/\s+/g, " ").slice(0, 84)}`,
         text,
-        dispositionReason: `antigravity_${type.toLowerCase()}`,
+        dispositionReason: reasonCode,
         isDuplicateEnvelope: false,
         sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
         rawLineNumbers: [line.lineNumber],
@@ -1286,8 +1315,11 @@ export function parseAntigravityTranscript(
       continue;
     }
 
-    rawRec.disposition = "removed_noise_or_meta";
-    rawRec.dispositionReason = `antigravity_unmapped:${type}`;
+    markRawLineUnrecognized(
+      rawRec,
+      type,
+      `未识别的 Antigravity native 记录类型 (${type})`,
+    );
   }
 
   for (const pending of pendingQueue) {
