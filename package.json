@@ -37,6 +37,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:browser": "tsc -p tsconfig.browser.json --noEmit",
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {},

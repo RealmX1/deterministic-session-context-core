@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import { builtinModules } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -24,24 +25,92 @@ import { assertPublishable } from "../src/core/verification-guards.ts";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 
-test("静态架构红线：src/core 与 src/adapters 零 node:* 模块导入（确保浏览器与 Vite 前端安全）", () => {
-  const dirs = [
+function collectTsFilesRecursively(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsFilesRecursively(full));
+    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+function extractModuleSpecifiers(source: string): string[] {
+  const specs: string[] = [];
+  const patterns = [
+    /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g,
+    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+    /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g,
+  ];
+  for (const re of patterns) {
+    for (const match of source.matchAll(re)) {
+      if (match[1]) specs.push(match[1]);
+    }
+  }
+  return specs;
+}
+
+test("静态架构红线：纯模块零 node:* 与内置导入、零 runtime 依赖、quality 不依赖 bundle/cli", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, "package.json"), "utf8")) as {
+    dependencies?: Record<string, string>;
+  };
+  assert.deepEqual(pkg.dependencies ?? {}, {}, "package.json 必须保持零第三方 runtime 依赖");
+
+  const builtinSet = new Set<string>();
+  for (const mod of builtinModules) {
+    builtinSet.add(mod);
+    if (mod.startsWith("node:")) {
+      builtinSet.add(mod.slice(5));
+    } else {
+      builtinSet.add(`node:${mod}`);
+    }
+  }
+
+  const requiredDirs = [
     path.join(PACKAGE_ROOT, "src", "core"),
     path.join(PACKAGE_ROOT, "src", "adapters"),
   ];
-  const forbiddenImportRe = /(?:from\s+["']node:|require\(\s*["']node:|from\s+["'](?:fs|path|os|crypto|child_process)["'])/;
+  const qualityDir = path.join(PACKAGE_ROOT, "src", "quality");
+  const allBrowserDirs = [...requiredDirs, ...(fs.existsSync(qualityDir) ? [qualityDir] : [])];
 
-  for (const dir of dirs) {
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".ts"));
+  for (const dir of allBrowserDirs) {
+    const files = collectTsFilesRecursively(dir);
     assert.ok(files.length > 0, `${dir} 应包含 TypeScript 源文件`);
-    for (const file of files) {
-      const fullPath = path.join(dir, file);
+    for (const fullPath of files) {
       const src = fs.readFileSync(fullPath, "utf8");
+      const specifiers = extractModuleSpecifiers(src);
+      for (const spec of specifiers) {
+        const bareTop = spec.startsWith("node:") ? spec : spec.split("/")[0] ?? spec;
+        assert.equal(
+          spec.startsWith("node:") || builtinSet.has(spec) || builtinSet.has(bareTop),
+          false,
+          `浏览器安全模块 ${fullPath} 禁止导入 Node 内置模块: ${spec}`,
+        );
+      }
       assert.equal(
-        forbiddenImportRe.test(src),
+        /\bimport\s*\(\s*["']node:/.test(src),
         false,
-        `浏览器安全模块 ${fullPath} 禁止导入 node:* 或内置 Node 模块`,
+        `浏览器安全模块 ${fullPath} 禁止动态导入 node:* 模块`,
       );
+    }
+  }
+
+  if (fs.existsSync(qualityDir)) {
+    const qualityFiles = collectTsFilesRecursively(qualityDir);
+    for (const fullPath of qualityFiles) {
+      const src = fs.readFileSync(fullPath, "utf8");
+      const specifiers = extractModuleSpecifiers(src);
+      for (const spec of specifiers) {
+        assert.equal(
+          /(?:^|\/)(?:bundle|cli)(?:\/|$)/.test(spec),
+          false,
+          `src/quality 模块 ${fullPath} 严禁导入 bundle 或 cli（含类型导入）: ${spec}`,
+        );
+      }
     }
   }
 });
