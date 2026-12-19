@@ -269,6 +269,18 @@ export interface UserPromptInputSegment {
   text: string;
 }
 
+/** Codex `request_user_input_async` 的一道题的作答；作答以一条用户消息送回，不走工具结果。 */
+export interface UserPromptAsyncQuestionReply {
+  /** 提问那次工具调用的 ID；回复里没写时为 null。 */
+  toolCallId: string | null;
+  /** 这是那次提问里的第几道题（从 0 起）；回复里没写时为 null。 */
+  questionIndex: number | null;
+  questionText: string;
+  answerText: string;
+  /** 提问时给出的选项；同一份转录里找不到那次提问时为 null。 */
+  offeredOptionLabels: string[] | null;
+}
+
 export interface CanonicalUserPromptItem extends CanonicalItemBase {
   kind: "user_prompt";
   text: string;
@@ -282,7 +294,16 @@ export interface CanonicalUserPromptItem extends CanonicalItemBase {
    * `sourceSpan.sourceLocator` 对 Codex 是行号，分叉后会变；这个 ID 不变，适合做出处和去重。
    */
   nativeMessageId?: string;
+  /**
+   * 仅当整条消息是 Codex 异步提问的作答包装时存在（`promptSource` 为 `codex_async_question_reply`）；
+   * `text` 仍是原样的包装，这里是拆出来的各题作答。
+   */
+  asyncQuestionReplies?: UserPromptAsyncQuestionReply[];
   rawTextBeforeUnwrap?: string;
+  /**
+   * 这条输入在原生转录里的形态。Codex 除普通用户消息外还有两种：`codex_skill_expansion`
+   * （用户写 `$技能名` 后由 Codex 展开的技能正文，不是用户写的字）与 `codex_async_question_reply`。
+   */
   promptSource: string | null;
   programmaticDeclarationSource: string | null;
   programmaticProvenanceFields: Record<string, string> | null;

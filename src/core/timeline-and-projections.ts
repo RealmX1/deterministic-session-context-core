@@ -1352,6 +1352,13 @@ export function buildSessionExtractionTrace(
             ? redactInputSegmentsConsistently(draft.inputSegments, redactedText, options.redactSecrets)
             : undefined,
         nativeMessageId: draft.nativeMessageId,
+        asyncQuestionReplies: draft.asyncQuestionReplies?.map((reply) => ({
+          ...reply,
+          questionText: maybeRedact(reply.questionText, options.redactSecrets, []),
+          answerText: maybeRedact(reply.answerText, options.redactSecrets, []),
+          offeredOptionLabels:
+            reply.offeredOptionLabels?.map((label) => maybeRedact(label, options.redactSecrets, [])) ?? null,
+        })),
         rawTextBeforeUnwrap: draft.rawTextBeforeUnwrap
           ? maybeRedact(draft.rawTextBeforeUnwrap, options.redactSecrets, [])
           : undefined,

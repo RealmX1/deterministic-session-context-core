@@ -20,6 +20,7 @@ import type {
   StructuredDecisionQuestion,
   StructuredDecisionResolutionState,
   TranscriptDialect,
+  UserPromptAsyncQuestionReply,
 } from "../core/schema.ts";
 import {
   CODEX_EXEC_KNOWN_ITEM_TYPES,
@@ -137,6 +138,67 @@ function isRealCodexUserText(text: string): boolean {
     return false;
   }
   return true;
+}
+
+/** 用户写 `$技能名` 后，Codex 另起一条用户消息放技能正文：整条就是一个 `<skill>…</skill>` 块。 */
+function isCodexSkillExpansionText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.startsWith("<skill>") && trimmed.endsWith("</skill>");
+}
+
+const CODEX_ASYNC_QUESTION_REPLY_PATTERN =
+  /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/u;
+
+/**
+ * `request_user_input_async` 的作答不走工具结果，而是一条用户消息：包装里是一个 JSON 数组，
+ * 每项有 `question`、`answer` 和 `questionItemId`（JSON 字符串 `[工具名, call_id, 第几题]`）。
+ * 形状对不上时返回 null，调用方按普通用户消息处理。
+ */
+function parseCodexAsyncQuestionReplyText(
+  text: string,
+  offeredOptionLabelsOf: (toolCallId: string, questionIndex: number) => string[] | null,
+): UserPromptAsyncQuestionReply[] | null {
+  const match = CODEX_ASYNC_QUESTION_REPLY_PATTERN.exec(text.trim());
+  if (!match) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(match[1] ?? "");
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return null;
+  }
+  const replies: UserPromptAsyncQuestionReply[] = [];
+  for (const entry of parsed) {
+    if (!isRecord(entry) || typeof entry.answer !== "string" || typeof entry.question !== "string") {
+      return null;
+    }
+    let toolCallId: string | null = null;
+    let questionIndex: number | null = null;
+    if (typeof entry.questionItemId === "string") {
+      try {
+        const itemId: unknown = JSON.parse(entry.questionItemId);
+        if (Array.isArray(itemId)) {
+          toolCallId = typeof itemId[1] === "string" ? itemId[1] : null;
+          questionIndex = typeof itemId[2] === "number" && Number.isInteger(itemId[2]) ? itemId[2] : null;
+        }
+      } catch {
+        // 题目定位读不出来时只是找不到选项，作答本身照收。
+      }
+    }
+    replies.push({
+      toolCallId,
+      questionIndex,
+      questionText: entry.question,
+      answerText: entry.answer,
+      offeredOptionLabels:
+        toolCallId !== null && questionIndex !== null ? offeredOptionLabelsOf(toolCallId, questionIndex) : null,
+    });
+  }
+  return replies;
 }
 
 function parseCodexQuestions(argsObj: Record<string, unknown> | null): StructuredDecisionQuestion[] {
@@ -1326,12 +1388,38 @@ export function parseCodexTranscript(
               rawLineNumbers: [line.lineNumber],
             });
           }
+          const asyncQuestionReplies = unwrapped.preamble
+            ? null
+            : parseCodexAsyncQuestionReplyText(combined, (toolCallId, questionIndex) => {
+                const asked = pendingCalls.get(toolCallId);
+                if (!asked || !Array.isArray(asked.argsObj?.questions)) {
+                  return null;
+                }
+                const question: unknown = asked.argsObj.questions[questionIndex];
+                if (!isRecord(question) || !Array.isArray(question.options)) {
+                  return null;
+                }
+                return question.options
+                  .map((option) =>
+                    typeof option === "string"
+                      ? option
+                      : isRecord(option)
+                        ? (asString(option.label) ?? asString(option.title) ?? "")
+                        : "",
+                  )
+                  .filter(Boolean);
+              });
           draftItems.push({
             kind: "user_prompt",
             timestampIso: ts,
             text: unwrapped.taskBody,
             rawTextBeforeUnwrap: unwrapped.preamble ? combined : undefined,
-            promptSource: "codex_response_item_user",
+            promptSource: asyncQuestionReplies
+              ? "codex_async_question_reply"
+              : isCodexSkillExpansionText(combined)
+                ? "codex_skill_expansion"
+                : "codex_response_item_user",
+            asyncQuestionReplies: asyncQuestionReplies ?? undefined,
             nativeMessageId: asString(payload.id)?.trim() || undefined,
             sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],

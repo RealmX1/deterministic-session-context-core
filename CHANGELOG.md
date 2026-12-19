@@ -3,6 +3,7 @@
 ## Unreleased（Parser 2.2.0 — 回合中途的用户消息与粘贴块分段）
 
 - **重要行为变更（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.2.0`。Claude Code 用户在 agent 回合进行中发出的消息只写成 `attachment`（`queued_command`）记录、不写 `user` 记录，此前整条不产出；现在人类来源的这类记录输出为 `user_prompt`（`promptSource` 为 `mid_turn_queued_command`，定位是该 attachment 记录的 uuid），因此同一份转录的用户消息条数、回合切分和严格意图信号都可能增加。非人类来源、非 prompt 模式或来历不明的排队命令不产出用户消息；同一条命令另有 `user` 记录时只算一次。
+- **新增（只增不改）**：Codex 的两种不是用户逐字输入的用户消息现在有标记，`text` 与是否产出都不变。用户写 `$技能名` 后由 Codex 展开的技能正文（整条是一个 `<skill>…</skill>` 块）的 `promptSource` 为 `codex_skill_expansion`；`request_user_input_async` 的作答包装（`<send_user_message_question_reply>`）的 `promptSource` 为 `codex_async_question_reply`，并在 `asyncQuestionReplies` 里给出逐题的问题、回答和提问时的选项（同一份转录里找不到那次提问时选项为 null）。
 - **宿主注意**：排队记录里不只有人写的话。宿主用 bracketed paste 代投的程序消息落下的是同一种记录，且 Claude 同样标成人类来源；它是不是真人输入，仍须由宿主的投递登记或来源声明块判断。
 - **新增（只增不改）**：`user_prompt` 可带 `inputSegments`，按原顺序标出哪些文字来自粘贴块（`pasted_content_block`）、哪些是键入的（`typed`）；各段拼接恒等于 `text`，密钥跨越分段边界时并成一段 `unresolved_after_redaction`，不在分段里留明文；`./adapters` 新增导出 `splitClaudeCodePastedContentSegments` 与 `CLAUDE_MID_TURN_QUEUED_COMMAND_PROMPT_SOURCE`。Codex 的 `response_item` 用户消息带上原生记录的消息 ID（`nativeMessageId`，分叉后不变；原有的行号定位不变）。新增封闭原因码 `claude_queued_command_not_human_prompt`、`claude_queued_command_duplicate_of_user_record`。
 
