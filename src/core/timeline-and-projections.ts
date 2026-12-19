@@ -65,6 +65,7 @@ import {
   type StrictIntentEvidenceProjection,
   type StrictIntentEvidenceSignal,
   type TranscriptDialect,
+  type UserPromptInputSegment,
 } from "./schema.ts";
 
 function inferFallbackDialect(harness: HarnessKind): TranscriptDialect {
@@ -118,6 +119,26 @@ function maybeRedact(
     hitSink.push(h);
   }
   return res.text;
+}
+
+/**
+ * 分段各自脱敏后，拼接必须与整条脱敏后的正文逐字相同。
+ * 密钥跨越分段边界时（例如粘贴 `password=`、再键入值），整条会被遮盖而单看每一段都不像密钥；
+ * 这时照段输出会把明文留在分段里，所以改成只输出一段「分不清」，正文用整条脱敏后的结果。
+ */
+function redactInputSegmentsConsistently(
+  segments: readonly UserPromptInputSegment[],
+  redactedWholeText: string,
+  enabled: boolean,
+): UserPromptInputSegment[] {
+  const redacted = segments.map((segment) => ({
+    origin: segment.origin,
+    text: maybeRedact(segment.text, enabled, []),
+  }));
+  if (redacted.map((segment) => segment.text).join("") === redactedWholeText) {
+    return redacted;
+  }
+  return [{ origin: "unresolved_after_redaction", text: redactedWholeText }];
 }
 
 export function truncateUtf8ByBytes(text: string, maxBytes: number): string {
@@ -1325,6 +1346,11 @@ export function buildSessionExtractionTrace(
         rawBytes: Math.max(calcRawBytes(), utf8ByteLength(redactedText)),
         redactionHits: hits,
         text: redactedText,
+        // 来源声明块会把 text 裁成声明内的正文，分段不再对应，故不输出。
+        inputSegments:
+          draft.inputSegments && textBody === draft.text
+            ? redactInputSegmentsConsistently(draft.inputSegments, redactedText, options.redactSecrets)
+            : undefined,
         rawTextBeforeUnwrap: draft.rawTextBeforeUnwrap
           ? maybeRedact(draft.rawTextBeforeUnwrap, options.redactSecrets, [])
           : undefined,

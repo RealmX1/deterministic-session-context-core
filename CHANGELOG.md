@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased（Parser 2.2.0 — 回合中途的用户消息与粘贴块分段）
+
+- **重要行为变更（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.2.0`。Claude Code 用户在 agent 回合进行中发出的消息只写成 `attachment`（`queued_command`）记录、不写 `user` 记录，此前整条不产出；现在人类来源的这类记录输出为 `user_prompt`（`promptSource` 为 `mid_turn_queued_command`，定位是该 attachment 记录的 uuid），因此同一份转录的用户消息条数、回合切分和严格意图信号都可能增加。非人类来源、非 prompt 模式或来历不明的排队命令不产出用户消息；同一条命令另有 `user` 记录时只算一次。
+- **宿主注意**：排队记录里不只有人写的话。宿主用 bracketed paste 代投的程序消息落下的是同一种记录，且 Claude 同样标成人类来源；它是不是真人输入，仍须由宿主的投递登记或来源声明块判断。
+- **新增（只增不改）**：`user_prompt` 可带 `inputSegments`，按原顺序标出哪些文字来自粘贴块（`pasted_content_block`）、哪些是键入的（`typed`）；各段拼接恒等于 `text`，密钥跨越分段边界时并成一段 `unresolved_after_redaction`，不在分段里留明文；`./adapters` 新增导出 `splitClaudeCodePastedContentSegments` 与 `CLAUDE_MID_TURN_QUEUED_COMMAND_PROMPT_SOURCE`。新增封闭原因码 `claude_queued_command_not_human_prompt`、`claude_queued_command_duplicate_of_user_record`。
+
 ## Unreleased（Parser 2.1.0 — 持续质量闭环 Phase 0）
 
 - **重要行为变更（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.1.0`（传入 `expectedParserVersion` 的宿主将自动重建旧缓存）。整包预算裁剪不再静默丢弃末尾人类否决或无文字结构化拒绝：当 `maxTotalBytes` 过小以致在首尾保留前提下仍无法容纳全部受保护人类信号时，将从原先静默裁剪改为抛出 `E_PROTECTED_EVENT_LOST`（退出码 4）；任意预算或正文截断均将 `manifest.completeness` 降级为 `partial_with_known_structural_gaps`。**宿主升级前请先以自身配置的 `maxTotalBytes` 做一次回归验证。**

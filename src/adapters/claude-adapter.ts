@@ -14,6 +14,7 @@ import type {
   StructuredDecisionQuestion,
   StructuredDecisionResolutionState,
   TranscriptDialect,
+  UserPromptInputSegment,
 } from "../core/schema.ts";
 import {
   CLAUDE_KNOWN_CONTENT_BLOCK_TYPES,
@@ -102,6 +103,9 @@ function extractQuestionsFromAskInput(input: unknown): StructuredDecisionQuestio
   return questions;
 }
 
+/** 回合中途排队命令产出的 user_prompt 所带的 promptSource；Claude 自己的 user 记录不会出现这个值。 */
+export const CLAUDE_MID_TURN_QUEUED_COMMAND_PROMPT_SOURCE = "mid_turn_queued_command";
+
 // Claude Code 2.1.330+ PTY bracketed paste 包装精确解包（仅用于 Claude 来源）。
 const CLAUDE_PASTED_OPEN_PREFIX = '<pasted_content id="';
 const CLAUDE_PASTED_OPEN_SUFFIX = '">\n';
@@ -121,11 +125,17 @@ function isClaudePastedId(candidate: string): boolean {
   return true;
 }
 
-export function unwrapClaudeCodePastedContentWrappers(text: string): string {
+/**
+ * 按粘贴包装把 Claude 用户正文切成「键入」与「粘贴块」分段；各段拼接等于解包后的正文。
+ * 不含任何粘贴块时返回 null。
+ */
+export function splitClaudeCodePastedContentSegments(
+  text: string,
+): UserPromptInputSegment[] | null {
   if (!text.includes(CLAUDE_PASTED_OPEN_PREFIX)) {
-    return text;
+    return null;
   }
-  const parts: string[] = [];
+  const parts: UserPromptInputSegment[] = [];
   let hasBlock = false;
   let consumedUntil = 0;
   let searchFrom = 0;
@@ -162,7 +172,7 @@ export function unwrapClaudeCodePastedContentWrappers(text: string): string {
       blockStart -= 1;
     }
     if (blockStart > consumedUntil) {
-      parts.push(text.slice(consumedUntil, blockStart));
+      parts.push({ origin: "typed", text: text.slice(consumedUntil, blockStart) });
     }
 
     consumedUntil = closeTagStart + closeTag.length;
@@ -174,18 +184,26 @@ export function unwrapClaudeCodePastedContentWrappers(text: string): string {
       consumedUntil += 1;
     }
 
-    parts.push(text.slice(bodyStart, Math.max(bodyStart, closeTagStart - 1)));
+    parts.push({
+      origin: "pasted_content_block",
+      text: text.slice(bodyStart, Math.max(bodyStart, closeTagStart - 1)),
+    });
     hasBlock = true;
     searchFrom = consumedUntil;
   }
 
   if (!hasBlock) {
-    return text;
+    return null;
   }
   if (consumedUntil < text.length) {
-    parts.push(text.slice(consumedUntil));
+    parts.push({ origin: "typed", text: text.slice(consumedUntil) });
   }
-  return parts.join("");
+  return parts;
+}
+
+export function unwrapClaudeCodePastedContentWrappers(text: string): string {
+  const segments = splitClaudeCodePastedContentSegments(text);
+  return segments ? segments.map((segment) => segment.text).join("") : text;
 }
 
 function extractInlineUserInstructionAfterRejection(resultText: string): string | null {
@@ -203,35 +221,36 @@ function extractInlineUserInstructionAfterRejection(resultText: string): string 
   return null;
 }
 
-function extractUserTextFromClaudeRecord(record: Record<string, unknown>): string | null {
-  const message = isRecord(record.message) ? record.message : null;
-  if (!message) {
-    return null;
-  }
-  let baseText: string | null = null;
-  if (typeof message.content === "string") {
-    baseText = message.content;
-  } else if (Array.isArray(message.content)) {
-    const textBlocks: string[] = [];
-    for (const block of message.content) {
-      if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
-        textBlocks.push(block.text);
-      }
-    }
-    if (textBlocks.length > 0) {
-      baseText = textBlocks.join("\n\n");
-    }
-  }
-  if (baseText === null) {
-    return null;
-  }
+interface ClaudeUserInput {
+  text: string;
+  /** 含粘贴块时的分段，拼接等于 text；不含时为 null。 */
+  segments: UserPromptInputSegment[] | null;
+}
 
-  const unwrappedBase = unwrapClaudeCodePastedContentWrappers(baseText);
+function readClaudeTextContent(content: unknown): string | null {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return null;
+  }
+  const textBlocks: string[] = [];
+  for (const block of content) {
+    if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
+      textBlocks.push(block.text);
+    }
+  }
+  return textBlocks.length > 0 ? textBlocks.join("\n\n") : null;
+}
+
+function buildClaudeUserInput(baseText: string, pastedContents: unknown): ClaudeUserInput {
+  const segments = splitClaudeCodePastedContentSegments(baseText);
+  const unwrappedBase = segments ? segments.map((segment) => segment.text).join("") : baseText;
 
   // 解包 Claude Code 的 pastedContents 附件（若存在）
-  if (isRecord(record.pastedContents)) {
+  if (isRecord(pastedContents)) {
     const extras: string[] = [];
-    for (const val of Object.values(record.pastedContents)) {
+    for (const val of Object.values(pastedContents)) {
       if (isRecord(val) && typeof val.content === "string" && val.content.trim()) {
         extras.push(val.content.trim());
       } else if (typeof val === "string" && val.trim()) {
@@ -239,10 +258,33 @@ function extractUserTextFromClaudeRecord(record: Record<string, unknown>): strin
       }
     }
     if (extras.length > 0) {
-      return `${unwrappedBase}\n\n${extras.join("\n\n")}`;
+      const withExtras: UserPromptInputSegment[] = segments
+        ? [...segments]
+        : [{ origin: "typed", text: unwrappedBase }];
+      for (const extra of extras) {
+        withExtras.push({ origin: "typed", text: "\n\n" });
+        withExtras.push({ origin: "pasted_content_block", text: extra });
+      }
+      return { text: `${unwrappedBase}\n\n${extras.join("\n\n")}`, segments: withExtras };
     }
   }
-  return unwrappedBase;
+  return { text: unwrappedBase, segments };
+}
+
+function extractUserInputFromClaudeRecord(record: Record<string, unknown>): ClaudeUserInput | null {
+  const message = isRecord(record.message) ? record.message : null;
+  if (!message) {
+    return null;
+  }
+  const baseText = readClaudeTextContent(message.content);
+  if (baseText === null) {
+    return null;
+  }
+  return buildClaudeUserInput(baseText, record.pastedContents);
+}
+
+function extractUserTextFromClaudeRecord(record: Record<string, unknown>): string | null {
+  return extractUserInputFromClaudeRecord(record)?.text ?? null;
 }
 
 function isClaudeRecordHumanConversationAdvancing(record: Record<string, unknown>): boolean {
@@ -482,6 +524,15 @@ export function parseClaudeTranscript(
     active: boolean;
   } = { planCallId: null, active: false };
 
+  // 回合中途被吸收的排队命令只落成 attachment 记录；同一条命令若也落成 user 记录，以 user 记录为准。
+  const userRecordUuids = new Set<string>();
+  for (const parsedLine of parsedLines) {
+    const candidate = parsedLine.value;
+    if (candidate && candidate.type === "user" && typeof candidate.uuid === "string") {
+      userRecordUuids.add(candidate.uuid);
+    }
+  }
+
   for (let i = 0; i < parsedLines.length; i += 1) {
     const line = parsedLines[i]!;
     const val = line.value;
@@ -630,6 +681,75 @@ export function parseClaudeTranscript(
         disposition: "removed_noise_or_meta",
         reasonCode: "claude_stream_json_result_envelope",
         detail: "Claude Code stream-json 结果封装（正文已在前序消息记录）",
+      });
+      continue;
+    }
+
+    // 用户在 agent 回合进行中发出的消息：Claude Code 不写 user 记录，只写一条
+    // attachment(queued_command)，并以 system-reminder 的形式并入当前回合。
+    const queuedCommand =
+      type === "attachment" &&
+      isRecord(val.attachment) &&
+      asString(val.attachment.type) === "queued_command"
+        ? val.attachment
+        : null;
+    if (queuedCommand) {
+      const queuedOriginKind = isRecord(queuedCommand.origin)
+        ? asString(queuedCommand.origin.kind)
+        : null;
+      const queuedCommandMode = asString(queuedCommand.commandMode);
+      const queuedBaseText = readClaudeTextContent(queuedCommand.prompt);
+      const isHumanPrompt =
+        queuedCommandMode === "prompt" &&
+        (queuedOriginKind === "human" ||
+          (queuedOriginKind === null && queuedCommand.humanTurn === true));
+      if (!isHumanPrompt || queuedBaseText === null || !queuedBaseText.trim()) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "claude_queued_command_not_human_prompt",
+          upstreamValue: queuedOriginKind ?? queuedCommandMode ?? "unknown",
+          detail: `排队命令不是人类发出的 prompt（commandMode=${queuedCommandMode ?? "?"}，origin.kind=${queuedOriginKind ?? "?"}）`,
+        });
+        continue;
+      }
+      const queuedSourceUuid = asString(queuedCommand.source_uuid);
+      if (queuedSourceUuid && userRecordUuids.has(queuedSourceUuid)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_duplicate_envelope",
+          reasonCode: "claude_queued_command_duplicate_of_user_record",
+          detail: "同一条排队命令已另有 user 记录，以 user 记录为准",
+        });
+        continue;
+      }
+      const queuedInput = buildClaudeUserInput(queuedBaseText, null);
+      const queuedDeclared = parseProgrammaticPromptInjectionProvenanceBlock(queuedInput.text);
+      if (!queuedDeclared && !isRealUserPrompt(queuedInput.text)) {
+        claimRawLineAsMetadata(rawRec, {
+          disposition: "removed_noise_or_meta",
+          reasonCode: "claude_non_prompt_system_wrapper",
+          detail: "本地命令包裹、系统提醒或非真实用户意图前缀",
+        });
+        draftItems.push({
+          kind: "system_event",
+          timestampIso: ts,
+          systemKind: "system_wrapper",
+          summary: queuedInput.text.replace(/\s+/g, " ").slice(0, 90),
+          text: queuedInput.text,
+          dispositionReason: "claude_non_prompt_system_wrapper",
+          isDuplicateEnvelope: false,
+          sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
+          rawLineNumbers: [line.lineNumber],
+        });
+        continue;
+      }
+      draftItems.push({
+        kind: "user_prompt",
+        timestampIso: ts,
+        text: queuedInput.text,
+        inputSegments: queuedInput.segments ?? undefined,
+        promptSource: CLAUDE_MID_TURN_QUEUED_COMMAND_PROMPT_SOURCE,
+        sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
+        rawLineNumbers: [line.lineNumber],
       });
       continue;
     }
@@ -1015,8 +1135,9 @@ export function parseClaudeTranscript(
     }
 
     // 普通用户消息
-    const userText = extractUserTextFromClaudeRecord(val);
-    if (!userText || !userText.trim()) {
+    const userInput = extractUserInputFromClaudeRecord(val);
+    const userText = userInput?.text ?? null;
+    if (!userInput || !userText || !userText.trim()) {
       claimRawLineAsMetadata(rawRec, {
         disposition: "removed_noise_or_meta",
         reasonCode: "claude_empty_user_message",
@@ -1111,6 +1232,7 @@ export function parseClaudeTranscript(
         kind: "user_prompt",
         timestampIso: ts,
         text: finalText,
+        inputSegments: !unwrapped.preamble && userInput.segments ? userInput.segments : undefined,
         rawTextBeforeUnwrap: unwrapped.preamble ? userText : undefined,
         promptSource,
         sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),

@@ -17,6 +17,7 @@ import type {
   StructuredDecisionResolutionState,
   ToolKind,
   TranscriptDialect,
+  UserPromptInputSegment,
 } from "../core/schema.ts";
 
 export interface ParsedJsonlLine {
@@ -33,6 +34,8 @@ export interface AdapterDraftUserPrompt {
   kind: "user_prompt";
   timestampIso: string | null;
   text: string;
+  /** 输入含粘贴块时的分段；各段拼接必须等于 `text`。 */
+  inputSegments?: UserPromptInputSegment[];
   rawTextBeforeUnwrap?: string;
   promptSource: string | null;
   forceProgrammatic?: boolean;

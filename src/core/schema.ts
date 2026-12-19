@@ -12,7 +12,7 @@ export type { DispositionReasonCode, RawLineClassification };
 
 export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
 
-export const DSCC_PARSER_VERSION = "2.1.0";
+export const DSCC_PARSER_VERSION = "2.2.0";
 
 export type TranscriptDialect =
   | "claude.native.v1"
@@ -258,9 +258,25 @@ export interface CanonicalItemBase {
   redactionHits: string[];
 }
 
+/**
+ * 用户输入里一段连续文字的来历。`pasted_content_block` 是 harness 标出的粘贴块正文，
+ * `typed` 是其余部分。粘贴块既可能是用户贴进来的别人写的内容，也可能是宿主用
+ * bracketed paste 代为送达的整条消息，二者只有宿主的投递登记能区分。
+ */
+export interface UserPromptInputSegment {
+  /** `unresolved_after_redaction`：密钥跨越了分段边界，脱敏后分不清哪部分是粘贴的，整条并成一段。 */
+  origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
+  text: string;
+}
+
 export interface CanonicalUserPromptItem extends CanonicalItemBase {
   kind: "user_prompt";
   text: string;
+  /**
+   * 仅当输入含粘贴块、且 `text` 未经来源声明块或工作区前言裁剪时存在；按原顺序排列。
+   * 各段拼接恒等于 `text`；密钥跨越分段边界时并成一段 `unresolved_after_redaction`，不留明文。
+   */
+  inputSegments?: UserPromptInputSegment[];
   rawTextBeforeUnwrap?: string;
   promptSource: string | null;
   programmaticDeclarationSource: string | null;

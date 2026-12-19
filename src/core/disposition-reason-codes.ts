@@ -63,6 +63,8 @@ export const DISPOSITION_REASON_CODES = [
   "claude_empty_user_message",
   "claude_non_human_origin",
   "claude_non_prompt_system_wrapper",
+  "claude_queued_command_not_human_prompt",
+  "claude_queued_command_duplicate_of_user_record",
   // Codex 适配器
   "codex_exec_thread_started",
   "codex_exec_turn_started",
