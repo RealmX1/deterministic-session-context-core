@@ -1332,6 +1332,7 @@ export function parseCodexTranscript(
             text: unwrapped.taskBody,
             rawTextBeforeUnwrap: unwrapped.preamble ? combined : undefined,
             promptSource: "codex_response_item_user",
+            nativeMessageId: asString(payload.id)?.trim() || undefined,
             sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],
           });

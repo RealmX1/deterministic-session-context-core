@@ -1351,6 +1351,7 @@ export function buildSessionExtractionTrace(
           draft.inputSegments && textBody === draft.text
             ? redactInputSegmentsConsistently(draft.inputSegments, redactedText, options.redactSecrets)
             : undefined,
+        nativeMessageId: draft.nativeMessageId,
         rawTextBeforeUnwrap: draft.rawTextBeforeUnwrap
           ? maybeRedact(draft.rawTextBeforeUnwrap, options.redactSecrets, [])
           : undefined,

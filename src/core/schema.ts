@@ -277,6 +277,11 @@ export interface CanonicalUserPromptItem extends CanonicalItemBase {
    * 各段拼接恒等于 `text`；密钥跨越分段边界时并成一段 `unresolved_after_redaction`，不留明文。
    */
   inputSegments?: UserPromptInputSegment[];
+  /**
+   * 原生记录自带的消息 ID；目前只有 Codex 的 `response_item` 用户消息有。
+   * `sourceSpan.sourceLocator` 对 Codex 是行号，分叉后会变；这个 ID 不变，适合做出处和去重。
+   */
+  nativeMessageId?: string;
   rawTextBeforeUnwrap?: string;
   promptSource: string | null;
   programmaticDeclarationSource: string | null;

@@ -36,6 +36,8 @@ export interface AdapterDraftUserPrompt {
   text: string;
   /** 输入含粘贴块时的分段；各段拼接必须等于 `text`。 */
   inputSegments?: UserPromptInputSegment[];
+  /** 原生记录自带的消息 ID（如 Codex `response_item` 的 `payload.id`）；分叉出的转录里不变。没有时不填。 */
+  nativeMessageId?: string;
   rawTextBeforeUnwrap?: string;
   promptSource: string | null;
   forceProgrammatic?: boolean;
