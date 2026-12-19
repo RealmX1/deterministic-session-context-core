@@ -39,7 +39,7 @@ export interface AdapterDraftUserPrompt {
   inputSegments?: UserPromptInputSegment[];
   /** 原生记录自带的消息 ID（如 Codex `response_item` 的 `payload.id`）；分叉出的转录里不变。没有时不填。 */
   nativeMessageId?: string;
-  /** 整条消息是 Codex 异步提问的作答包装时，拆出来的各题作答。 */
+  /** 整条消息是 Codex 异步提问的作答包装时，拆出来的各题作答；每题是否对上了原提问见 `askedQuestionFound`。 */
   asyncQuestionReplies?: UserPromptAsyncQuestionReply[];
   rawTextBeforeUnwrap?: string;
   promptSource: string | null;

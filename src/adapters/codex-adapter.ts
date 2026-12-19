@@ -159,14 +159,80 @@ function isCodexSkillExpansionText(text: string): boolean {
 const CODEX_ASYNC_QUESTION_REPLY_PATTERN =
   /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/u;
 
+/** 异步提问工具的名字；作答包装指向的那次工具调用必须是它，才算找到了原提问。 */
+const CODEX_ASYNC_QUESTION_TOOL_NAME = "request_user_input_async";
+
+/**
+ * 原提问里一道题的题面可能落在的字段。真实转录（Codex 0.171–0.179）里题面只在 `title`；
+ * `question` / `prompt` 是同步提问工具 `request_user_input` 用过的写法，一并认。
+ */
+const CODEX_ASKED_QUESTION_TEXT_FIELDS = ["title", "question", "prompt"] as const;
+
+/** 作答包装指向的那道题在原提问里的样子；`null` 表示这份转录里没有能对上的提问。 */
+type CodexAskedAsyncQuestionLookup = (
+  toolCallId: string,
+  questionIndex: number,
+  repliedQuestionText: string,
+) => { offeredOptionLabels: string[] | null } | null;
+
+/**
+ * 核对作答包装指向的原提问：那次调用必须是异步提问工具、题号上确有一道题、
+ * 而且包装里写的题面与原提问的题面一致。任何一项对不上都返回 null——
+ * 包装是一条用户消息，里面的题面和调用 ID 可以随便写，不核对就会让别的话冒充成对某个提问的作答。
+ *
+ * 题面的比较判据：真实转录里包装的 `question` 是原提问 `title` 的原样照抄（本机 15 条作答全部逐字相等），
+ * 所以只做与去重相同的归一化（换行统一、去首尾空白），区分大小写，不折叠中间的空白。
+ */
+function lookUpCodexAskedAsyncQuestion(
+  asked: { toolName: string; argsObj: Record<string, unknown> | null } | undefined,
+  questionIndex: number,
+  repliedQuestionText: string,
+): { offeredOptionLabels: string[] | null } | null {
+  if (!asked || asked.toolName !== CODEX_ASYNC_QUESTION_TOOL_NAME || !Array.isArray(asked.argsObj?.questions)) {
+    return null;
+  }
+  const question: unknown = asked.argsObj.questions[questionIndex];
+  if (!isRecord(question)) {
+    return null;
+  }
+  const repliedKey = normalizePromptExactCaseForEnvelopeDedup(repliedQuestionText);
+  const questionTextMatches = CODEX_ASKED_QUESTION_TEXT_FIELDS.some((field) => {
+    const askedText = question[field];
+    return (
+      typeof askedText === "string" &&
+      askedText.trim() !== "" &&
+      normalizePromptExactCaseForEnvelopeDedup(askedText) === repliedKey
+    );
+  });
+  if (!questionTextMatches) {
+    return null;
+  }
+  if (!Array.isArray(question.options)) {
+    // 没给选项的自由输入题：提问找到了，只是没有选项可列。
+    return { offeredOptionLabels: null };
+  }
+  return {
+    offeredOptionLabels: question.options
+      .map((option) =>
+        typeof option === "string"
+          ? option
+          : isRecord(option)
+            ? (asString(option.label) ?? asString(option.title) ?? "")
+            : "",
+      )
+      .filter(Boolean),
+  };
+}
+
 /**
  * `request_user_input_async` 的作答不走工具结果，而是一条用户消息：包装里是一个 JSON 数组，
  * 每项有 `question`、`answer` 和 `questionItemId`（JSON 字符串 `[工具名, call_id, 第几题]`）。
  * 形状对不上时返回 null，调用方按普通用户消息处理。
+ * 每道题另经 `lookUpAskedQuestion` 核对原提问，结果记在 `askedQuestionFound` 上。
  */
 function parseCodexAsyncQuestionReplyText(
   text: string,
-  offeredOptionLabelsOf: (toolCallId: string, questionIndex: number) => string[] | null,
+  lookUpAskedQuestion: CodexAskedAsyncQuestionLookup,
 ): UserPromptAsyncQuestionReply[] | null {
   const match = CODEX_ASYNC_QUESTION_REPLY_PATTERN.exec(text.trim());
   if (!match) {
@@ -196,16 +262,20 @@ function parseCodexAsyncQuestionReplyText(
           questionIndex = typeof itemId[2] === "number" && Number.isInteger(itemId[2]) ? itemId[2] : null;
         }
       } catch {
-        // 题目定位读不出来时只是找不到选项，作答本身照收。
+        // 题目定位读不出来时只是找不到原提问，作答本身照收。
       }
     }
+    const askedQuestion =
+      toolCallId !== null && questionIndex !== null
+        ? lookUpAskedQuestion(toolCallId, questionIndex, entry.question)
+        : null;
     replies.push({
       toolCallId,
       questionIndex,
       questionText: entry.question,
       answerText: entry.answer,
-      offeredOptionLabels:
-        toolCallId !== null && questionIndex !== null ? offeredOptionLabelsOf(toolCallId, questionIndex) : null,
+      offeredOptionLabels: askedQuestion?.offeredOptionLabels ?? null,
+      askedQuestionFound: askedQuestion !== null,
     });
   }
   return replies;
@@ -886,6 +956,113 @@ export function parseCodexExecJsonTranscript(
   };
 }
 
+/** 预扫描时记下的一条真实用户消息记录，供双写配对用。 */
+interface CodexUserMessageRecordForDualWritePairing {
+  recordKind: "event_msg" | "response_item";
+  lineNumber: number;
+  /** 在已解析行序列里的序号（空行不占序号）。 */
+  parsedLineOrdinal: number;
+  bodyKey: string;
+  timestampMs: number | null;
+  /** 仅 `response_item` 有。 */
+  nativeMessageId: string | undefined;
+  /** 文件里排在这条之前的「带消息内容的记录」条数，见 `isCodexDualWrittenUserMessagePair`。 */
+  contentRecordsBefore: number;
+}
+
+/** 双写的两条记录时间戳最多相差这么多毫秒；超过就不是同一条消息。 */
+const CODEX_DUAL_WRITE_MAX_TIMESTAMP_GAP_MS = 1000;
+
+function parseCodexTimestampMs(timestampIso: string | null): number | null {
+  const ms = timestampIso === null ? Number.NaN : Date.parse(timestampIso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function codexUserMessageRecordTimestampGapMs(
+  a: CodexUserMessageRecordForDualWritePairing,
+  b: CodexUserMessageRecordForDualWritePairing,
+): number | null {
+  return a.timestampMs === null || b.timestampMs === null ? null : Math.abs(a.timestampMs - b.timestampMs);
+}
+
+/**
+ * `earlier` 与 `later`（按文件顺序，且两者之间没有别的真实用户消息记录）是不是同一条消息的双写。
+ *
+ * 判据的依据：本包夹具里双写的两条都是相邻行、时间戳相同或都没有时间戳，两种先后顺序都有；
+ * 手头 Codex 0.163–0.179 的真实转录没有一份写 `event_msg:user_message`，旧式双写的间距没有实测数据，
+ * 所以按「同一时刻由同一进程连写两条」从严定：
+ *  1. 一条是 `event_msg`、一条是 `response_item`，正文归一化后相同；
+ *  2. 两条都有时间戳时相差不超过 1 秒，超过就否决（哪怕行号相邻）；
+ *  3. 并且满足其一：(a) 两条在文件里紧挨着（中间没有别的记录）；
+ *     (b) 两条都有时间戳（已满足第 2 点），中间只夹着不带消息内容的簿记记录
+ *     （不夹任何 `response_item`、`compacted`、解析失败的行，也不夹用户消息、回答、推理或完成项事件）。
+ * 没有时间戳又不相邻的不算双写：宁可两条都留，也不把别的消息当回显丢掉。
+ */
+function isCodexDualWrittenUserMessagePair(
+  earlier: CodexUserMessageRecordForDualWritePairing,
+  later: CodexUserMessageRecordForDualWritePairing,
+): boolean {
+  if (earlier.recordKind === later.recordKind || earlier.bodyKey !== later.bodyKey) {
+    return false;
+  }
+  const timestampGapMs = codexUserMessageRecordTimestampGapMs(earlier, later);
+  if (timestampGapMs !== null && timestampGapMs > CODEX_DUAL_WRITE_MAX_TIMESTAMP_GAP_MS) {
+    return false;
+  }
+  if (later.parsedLineOrdinal === earlier.parsedLineOrdinal + 1) {
+    return true;
+  }
+  // `earlier` 自己是带消息内容的记录，差值为 1 即两条之间没有别的。
+  return timestampGapMs !== null && later.contentRecordsBefore - earlier.contentRecordsBefore === 1;
+}
+
+/**
+ * 把双写的 `event_msg` 与 `response_item` 一一配对：一条 `event_msg` 只和它自己那条 `response_item` 配，
+ * 不按「整个会话里同文的出现次序」配——否则先前一条只写了 `response_item` 的同文消息会被当成后面消息的回显丢掉，
+ * ID 也跟着串到后面那条上。
+ *
+ * 连续同文双写时，中间两行有时比各自的回显还近。只在相邻用户记录间配对，
+ * 先让配对数最多，再选时间差总和最小的方案，平局优先配较早的一对。
+ */
+function pairCodexDualWrittenUserMessages(records: readonly CodexUserMessageRecordForDualWritePairing[]): {
+  /** 保留下来的 `event_msg` 行号 → 与它配对的 `response_item`。 */
+  pairedResponseByEventLine: Map<number, CodexUserMessageRecordForDualWritePairing>;
+  /** 作为回显丢掉的 `response_item` 行号。 */
+  echoResponseLines: Set<number>;
+} {
+  const pairedResponseByEventLine = new Map<number, CodexUserMessageRecordForDualWritePairing>();
+  const echoResponseLines = new Set<number>();
+  // 从末尾计算每段后缀的最优选择。配对后跳过两行，不配则只跳过当前行。
+  const pairHere = new Uint8Array(records.length);
+  let nextBest = { count: 0, gap: 0 };
+  let afterNextBest = nextBest;
+  for (let i = records.length - 2; i >= 0; i -= 1) {
+    const current = records[i]!;
+    const next = records[i + 1]!;
+    let best = nextBest;
+    if (isCodexDualWrittenUserMessagePair(current, next)) {
+      const count = afterNextBest.count + 1;
+      const gap = afterNextBest.gap + (codexUserMessageRecordTimestampGapMs(current, next) ?? 0);
+      if (count > best.count || (count === best.count && gap <= best.gap)) {
+        pairHere[i] = 1;
+        best = { count, gap };
+      }
+    }
+    afterNextBest = nextBest;
+    nextBest = best;
+  }
+  for (let i = 0; i + 1 < records.length; i += 1) {
+    if (!pairHere[i]) continue;
+    const current = records[i]!;
+    const next = records[i + 1]!;
+    const [eventRecord, responseRecord] = current.recordKind === "event_msg" ? [current, next] : [next, current];
+    pairedResponseByEventLine.set(eventRecord.lineNumber, responseRecord);
+    echoResponseLines.add(responseRecord.lineNumber);
+    i += 1;
+  }
+  return { pairedResponseByEventLine, echoResponseLines };
+}
+
 interface PendingCodexCall {
   callId: string;
   toolName: string;
@@ -918,22 +1095,34 @@ export function parseCodexTranscript(
   let gitBranch: string | null = null;
   let modelId: string | null = null;
 
-  const eventUserMsgQuota = new Map<string, number>();
-  // 同一条消息双写成 event_msg 与 response_item 时保留前者，但原生消息 ID 只在后者上：
-  // 按正文归组、按出现顺序排队，第 k 条 event_msg 取第 k 条同文 response_item 的 ID（与下面的按次抵消一一对应）。
-  const responseUserNativeMessageIdsByKey = new Map<string, (string | undefined)[]>();
+  // 同一条消息双写成 event_msg 与 response_item 时保留 event_msg 那条，原生消息 ID 取自与它配对的 response_item；
+  // 先按文件顺序记下所有真实用户消息记录，扫完再配对（见 `pairCodexDualWrittenUserMessages`）。
+  const userMessageRecordsForDualWritePairing: CodexUserMessageRecordForDualWritePairing[] = [];
+  let contentRecordsSeen = 0;
   const responseAssistantQuota = new Map<string, number>();
   const itemCompletedAssistantQuota = new Map<string, number>();
 
-  for (const line of parsedLines) {
+  for (let parsedLineOrdinal = 0; parsedLineOrdinal < parsedLines.length; parsedLineOrdinal += 1) {
+    const line = parsedLines[parsedLineOrdinal]!;
     const val = line.value;
     if (!val) {
       rawLines.push(makeInitialRawLineRecord(line, "parse_error", null));
+      contentRecordsSeen += 1;
       continue;
     }
     const outerType = asString(val.type) ?? "unknown";
     const payload = isRecord(val.payload) ? val.payload : null;
     const payloadType = payload ? asString(payload.type) : null;
+    const contentRecordsBefore = contentRecordsSeen;
+    if (
+      outerType === "response_item" ||
+      outerType === "compacted" ||
+      (outerType === "event_msg" &&
+        (payloadType === "user_message" || payloadType === "agent_message" ||
+          payloadType === "agent_reasoning" || payloadType === "item_completed"))
+    ) {
+      contentRecordsSeen += 1;
+    }
     const nestedItemType =
       payloadType === "item_completed" && payload && isRecord(payload.item)
         ? asString(payload.item.type)
@@ -957,8 +1146,15 @@ export function parseCodexTranscript(
     } else if (outerType === "event_msg" && payloadType === "user_message" && payload) {
       const msg = asString(payload.message);
       if (msg && isRealCodexUserText(msg)) {
-        const key = normalizePromptExactCaseForEnvelopeDedup(msg);
-        eventUserMsgQuota.set(key, (eventUserMsgQuota.get(key) ?? 0) + 1);
+        userMessageRecordsForDualWritePairing.push({
+          recordKind: "event_msg",
+          lineNumber: line.lineNumber,
+          parsedLineOrdinal,
+          bodyKey: normalizePromptExactCaseForEnvelopeDedup(msg),
+          timestampMs: parseCodexTimestampMs(ts),
+          nativeMessageId: undefined,
+          contentRecordsBefore,
+        });
       }
     } else if (
       outerType === "response_item" &&
@@ -968,10 +1164,15 @@ export function parseCodexTranscript(
     ) {
       const combined = readCodexResponseItemRealUserText(payload);
       if (combined !== null) {
-        const key = normalizePromptExactCaseForEnvelopeDedup(combined);
-        const nativeMessageIds = responseUserNativeMessageIdsByKey.get(key) ?? [];
-        nativeMessageIds.push(asString(payload.id)?.trim() || undefined);
-        responseUserNativeMessageIdsByKey.set(key, nativeMessageIds);
+        userMessageRecordsForDualWritePairing.push({
+          recordKind: "response_item",
+          lineNumber: line.lineNumber,
+          parsedLineOrdinal,
+          bodyKey: normalizePromptExactCaseForEnvelopeDedup(combined),
+          timestampMs: parseCodexTimestampMs(ts),
+          nativeMessageId: asString(payload.id)?.trim() || undefined,
+          contentRecordsBefore,
+        });
       }
     } else if (
       outerType === "response_item" &&
@@ -998,28 +1199,15 @@ export function parseCodexTranscript(
     rawLineByNo.set(r.lineNumber, r);
   }
 
+  const { pairedResponseByEventLine, echoResponseLines } = pairCodexDualWrittenUserMessages(
+    userMessageRecordsForDualWritePairing,
+  );
+
   const pendingCalls = new Map<string, PendingCodexCall>();
   const activeCallOrder: PendingCodexCall[] = [];
 
-  const offeredOptionLabelsOfAskedQuestion = (toolCallId: string, questionIndex: number): string[] | null => {
-    const asked = pendingCalls.get(toolCallId);
-    if (!asked || !Array.isArray(asked.argsObj?.questions)) {
-      return null;
-    }
-    const question: unknown = asked.argsObj.questions[questionIndex];
-    if (!isRecord(question) || !Array.isArray(question.options)) {
-      return null;
-    }
-    return question.options
-      .map((option) =>
-        typeof option === "string"
-          ? option
-          : isRecord(option)
-            ? (asString(option.label) ?? asString(option.title) ?? "")
-            : "",
-      )
-      .filter(Boolean);
-  };
+  const lookUpAskedAsyncQuestion: CodexAskedAsyncQuestionLookup = (toolCallId, questionIndex, repliedQuestionText) =>
+    lookUpCodexAskedAsyncQuestion(pendingCalls.get(toolCallId), questionIndex, repliedQuestionText);
 
   /** 按正文形状判断这条用户消息的来历；event_msg 与 response_item 两种记录共用，谁被保留都得到同样的分类。 */
   const classifyCodexUserPromptSource = (
@@ -1029,7 +1217,7 @@ export function parseCodexTranscript(
   ): { promptSource: string; asyncQuestionReplies: UserPromptAsyncQuestionReply[] | undefined } => {
     const asyncQuestionReplies = hasWorkspacePreamble
       ? null
-      : parseCodexAsyncQuestionReplyText(rawText, offeredOptionLabelsOfAskedQuestion);
+      : parseCodexAsyncQuestionReplyText(rawText, lookUpAskedAsyncQuestion);
     return {
       promptSource: asyncQuestionReplies
         ? "codex_async_question_reply"
@@ -1178,9 +1366,8 @@ export function parseCodexTranscript(
           rawTextBeforeUnwrap: unwrapped.preamble ? msg : undefined,
           promptSource: eventPromptSource.promptSource,
           asyncQuestionReplies: eventPromptSource.asyncQuestionReplies,
-          nativeMessageId: responseUserNativeMessageIdsByKey
-            .get(normalizePromptExactCaseForEnvelopeDedup(msg))
-            ?.shift(),
+          // 只取与这条配对的 response_item 的 ID；配不上对就不填，不借同文的别的消息的。
+          nativeMessageId: pairedResponseByEventLine.get(line.lineNumber)?.nativeMessageId,
           sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
@@ -1425,14 +1612,11 @@ export function parseCodexTranscript(
             });
             continue;
           }
-          const key = normalizePromptExactCaseForEnvelopeDedup(combined);
-          const quota = eventUserMsgQuota.get(key) ?? 0;
-          if (quota > 0) {
-            eventUserMsgQuota.set(key, quota - 1);
+          if (echoResponseLines.has(line.lineNumber)) {
             claimRawLineAsMetadata(rawRec, {
               disposition: "removed_duplicate_envelope",
               reasonCode: "codex_duplicate_user_response_item_echo",
-              detail: "与 event_msg:user_message 重复的回显 envelope，按次抵消",
+              detail: "与配对的 event_msg:user_message 重复的回显 envelope",
             });
             draftItems.push({
               kind: "system_event",

@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased（Parser 2.2.1 — 双写去重不再丢原生消息 ID 与来源分类）
+## Unreleased（Parser 2.2.1 — 双写去重不再丢原生消息 ID 与来源分类，双写只与自己那条配对，异步作答核对原提问）
 
-- **修复（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.2.1`。Codex 同一条用户消息双写成 `event_msg:user_message` 与 `response_item` 时保留的是前者，原生消息 ID 与来源分类却只在后者上，去重后丢失。现在不管两种记录谁先谁后，保留下来的那条都带上配对 `response_item` 的 `nativeMessageId`（同文多条按出现顺序一一配对），并按正文形状得到 `codex_skill_expansion` / `codex_async_question_reply`（含 `asyncQuestionReplies`）；普通正文的 `promptSource` 仍是 `codex_event_user_message`，条数、`text` 与行号定位不变。
+- **修复（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.2.1`。Codex 同一条用户消息双写成 `event_msg:user_message` 与 `response_item` 两条记录时，保留 `event_msg` 那条、丢掉 `response_item` 那条；原生消息 ID 与来源分类原先只在被丢掉的 `response_item` 上，去重后丢失。现在不管两条记录谁先谁后，保留下来的 `event_msg` 那条都带上与它配对的 `response_item` 的 `nativeMessageId`，并按正文形状得到 `codex_skill_expansion` / `codex_async_question_reply`（含 `asyncQuestionReplies`）；普通正文的 `promptSource` 仍是 `codex_event_user_message`，`text` 与行号定位不变。
+- **修复（行为变更）**：Codex 双写的配对不再按「整个会话里同文的出现次序」做。此前先有一条只写了 `response_item` 的消息、后面又有一条同文的双写消息时，先前那条会被当成回显丢掉，它的 ID 串到后面那条上，后面那条的 `response_item` 反而被留下（两条都落在后面的时间点）。现在一条 `event_msg` 只和它自己那条 `response_item` 配对：正文相同；两条都有时间戳时相差不超过 1 秒；并且两条在文件里紧挨着，或者（都有时间戳时）中间只夹着不带消息内容的簿记记录。推理和完成项也会隔开消息。连续同文时优先配成最多的对，再比较时间差。配上对的，丢掉的就是配对的那条 `response_item`，ID 取自它；配不上对的 `event_msg` 没有 `nativeMessageId`，没被配对的 `response_item` 照常输出、用自己的 ID。因此同文但隔得远的 `event_msg` 与 `response_item` 现在会各输出一条，不再合并。
+- **修复（行为变更）**：Codex 异步提问的作答（`asyncQuestionReplies`）现在核对原提问。作答包装是一条用户消息，里面的调用 ID 和题面都可以随便写；此前只按调用 ID 和题号取选项，题面照抄包装，也不看那次调用是不是提问工具。现在按调用 ID 和题号找到原提问后，要求那次调用确实是 `request_user_input_async`，并且包装里的题面与原提问的题面相同（只统一换行、去首尾空白，区分大小写）；对不上的那道题 `askedQuestionFound` 为 false、`offeredOptionLabels` 为 null，`questionText` 仍是包装里写的原文但未经核对。
+- **新增（只增不改）**：`asyncQuestionReplies` 的每道题带可选字段 `askedQuestionFound`（boolean），表示同一份转录里找到了它回答的那次提问并通过上面的核对，与那道题有没有选项无关。没给选项的自由输入题此前只能靠 `offeredOptionLabels !== null` 判断，会被误当成找不到提问；这类题现在是 `askedQuestionFound: true`、`offeredOptionLabels: null`。`offeredOptionLabels` 的含义不变。
 - **新增（只增不改）**：Claude 驳回计划后的那句输入（`plan_lifecycle_event`，`stage` 为 `rejected_followup`）含粘贴块时带 `followupInstructionSegments`，含义与 `user_prompt` 的 `inputSegments` 相同，各段拼接恒等于 `followupInstructionText`；不含粘贴块时没有这个字段。
 - **修复**：Claude 排队命令的 `isMeta` 挂在 `attachment` 上；`attachment.isMeta === true` 的记录不再产出用户消息（原因码仍是 `claude_queued_command_not_human_prompt`）。
 

@@ -269,16 +269,30 @@ export interface UserPromptInputSegment {
   text: string;
 }
 
-/** Codex `request_user_input_async` 的一道题的作答；作答以一条用户消息送回，不走工具结果。 */
+/**
+ * Codex `request_user_input_async` 的一道题的作答；作答以一条用户消息送回，不走工具结果。
+ * 作答包装只是一条用户消息，里面的调用 ID 和题面都可以随便写；它是不是真的在回答某次提问，看 `askedQuestionFound`。
+ */
 export interface UserPromptAsyncQuestionReply {
-  /** 提问那次工具调用的 ID；回复里没写时为 null。 */
+  /** 提问那次工具调用的 ID，照抄作答包装；包装里没写时为 null。 */
   toolCallId: string | null;
-  /** 这是那次提问里的第几道题（从 0 起）；回复里没写时为 null。 */
+  /** 这是那次提问里的第几道题（从 0 起），照抄作答包装；包装里没写时为 null。 */
   questionIndex: number | null;
+  /** 作答包装里写的题面。`askedQuestionFound` 不为 true 时它没有经过核对，不能当成 agent 问过这句话。 */
   questionText: string;
   answerText: string;
-  /** 提问时给出的选项；同一份转录里找不到那次提问时为 null。 */
+  /**
+   * 提问时给出的选项。为 null 有两种情况：没找到对应的提问（`askedQuestionFound` 为 false），
+   * 或者找到了、但那道题是没给选项的自由输入题。要判断「有没有找到提问」请看 `askedQuestionFound`，不要看这里是否为 null。
+   */
   offeredOptionLabels: string[] | null;
+  /**
+   * 同一份转录里找到了这条作答回答的那次提问，并且核对一致：`toolCallId` 指向的调用确实是
+   * `request_user_input_async`，`questionIndex` 上确有一道题，那道题的题面与 `questionText` 相同
+   * （只统一换行、去首尾空白，区分大小写）。与那道题有没有选项无关。
+   * 任何一项对不上都是 false。字段缺失只出现在加入本字段之前生成的旧数据里，含义是「未核对」。
+   */
+  askedQuestionFound?: boolean;
 }
 
 export interface CanonicalUserPromptItem extends CanonicalItemBase {
@@ -290,8 +304,9 @@ export interface CanonicalUserPromptItem extends CanonicalItemBase {
    */
   inputSegments?: UserPromptInputSegment[];
   /**
-   * 原生记录自带的消息 ID；目前只有 Codex 的 `response_item` 用户消息有
-   * （同一条消息双写成 `event_msg` 时保留的是后者，ID 从配对的 `response_item` 带过来）。
+   * 原生记录自带的消息 ID；目前只有 Codex 的 `response_item` 用户消息有。
+   * 同一条消息双写成 `event_msg` 与 `response_item` 两条记录时，保留 `event_msg` 那条，
+   * ID 取自与它配对的 `response_item`；`event_msg` 配不上对时没有这个字段。
    * `sourceSpan.sourceLocator` 对 Codex 是行号，分叉后会变；这个 ID 不变，适合做出处和去重。
    */
   nativeMessageId?: string;

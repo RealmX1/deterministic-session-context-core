@@ -1353,6 +1353,7 @@ export function buildSessionExtractionTrace(
             : undefined,
         nativeMessageId: draft.nativeMessageId,
         asyncQuestionReplies: draft.asyncQuestionReplies?.map((reply) => ({
+          // 定位与 `askedQuestionFound` 原样带过，只有下面三处文字要遮盖。
           ...reply,
           questionText: maybeRedact(reply.questionText, options.redactSecrets, []),
           answerText: maybeRedact(reply.answerText, options.redactSecrets, []),
