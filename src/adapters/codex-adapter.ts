@@ -140,6 +140,16 @@ function isRealCodexUserText(text: string): boolean {
   return true;
 }
 
+/** `response_item` 用户消息里去掉环境注入块之后的正文；一块真实正文都没有时为 null。 */
+function readCodexResponseItemRealUserText(payload: Record<string, unknown>): string | null {
+  const content = Array.isArray(payload.content) ? payload.content : [];
+  const realBlocks = content
+    .map((c) => (isRecord(c) && typeof c.text === "string" ? c.text : ""))
+    .filter((t) => Boolean(t) && isRealCodexUserText(t))
+    .map((t) => t.trim());
+  return realBlocks.length > 0 ? realBlocks.join("\n\n") : null;
+}
+
 /** 用户写 `$技能名` 后，Codex 另起一条用户消息放技能正文：整条就是一个 `<skill>…</skill>` 块。 */
 function isCodexSkillExpansionText(text: string): boolean {
   const trimmed = text.trim();
@@ -909,6 +919,9 @@ export function parseCodexTranscript(
   let modelId: string | null = null;
 
   const eventUserMsgQuota = new Map<string, number>();
+  // 同一条消息双写成 event_msg 与 response_item 时保留前者，但原生消息 ID 只在后者上：
+  // 按正文归组、按出现顺序排队，第 k 条 event_msg 取第 k 条同文 response_item 的 ID（与下面的按次抵消一一对应）。
+  const responseUserNativeMessageIdsByKey = new Map<string, (string | undefined)[]>();
   const responseAssistantQuota = new Map<string, number>();
   const itemCompletedAssistantQuota = new Map<string, number>();
 
@@ -951,6 +964,19 @@ export function parseCodexTranscript(
       outerType === "response_item" &&
       payloadType === "message" &&
       payload &&
+      asString(payload.role) === "user"
+    ) {
+      const combined = readCodexResponseItemRealUserText(payload);
+      if (combined !== null) {
+        const key = normalizePromptExactCaseForEnvelopeDedup(combined);
+        const nativeMessageIds = responseUserNativeMessageIdsByKey.get(key) ?? [];
+        nativeMessageIds.push(asString(payload.id)?.trim() || undefined);
+        responseUserNativeMessageIdsByKey.set(key, nativeMessageIds);
+      }
+    } else if (
+      outerType === "response_item" &&
+      payloadType === "message" &&
+      payload &&
       asString(payload.role) === "assistant" &&
       Array.isArray(payload.content)
     ) {
@@ -974,6 +1000,45 @@ export function parseCodexTranscript(
 
   const pendingCalls = new Map<string, PendingCodexCall>();
   const activeCallOrder: PendingCodexCall[] = [];
+
+  const offeredOptionLabelsOfAskedQuestion = (toolCallId: string, questionIndex: number): string[] | null => {
+    const asked = pendingCalls.get(toolCallId);
+    if (!asked || !Array.isArray(asked.argsObj?.questions)) {
+      return null;
+    }
+    const question: unknown = asked.argsObj.questions[questionIndex];
+    if (!isRecord(question) || !Array.isArray(question.options)) {
+      return null;
+    }
+    return question.options
+      .map((option) =>
+        typeof option === "string"
+          ? option
+          : isRecord(option)
+            ? (asString(option.label) ?? asString(option.title) ?? "")
+            : "",
+      )
+      .filter(Boolean);
+  };
+
+  /** 按正文形状判断这条用户消息的来历；event_msg 与 response_item 两种记录共用，谁被保留都得到同样的分类。 */
+  const classifyCodexUserPromptSource = (
+    rawText: string,
+    hasWorkspacePreamble: boolean,
+    plainPromptSource: string,
+  ): { promptSource: string; asyncQuestionReplies: UserPromptAsyncQuestionReply[] | undefined } => {
+    const asyncQuestionReplies = hasWorkspacePreamble
+      ? null
+      : parseCodexAsyncQuestionReplyText(rawText, offeredOptionLabelsOfAskedQuestion);
+    return {
+      promptSource: asyncQuestionReplies
+        ? "codex_async_question_reply"
+        : isCodexSkillExpansionText(rawText)
+          ? "codex_skill_expansion"
+          : plainPromptSource,
+      asyncQuestionReplies: asyncQuestionReplies ?? undefined,
+    };
+  };
 
   const findLatestActiveExecParent = (): PendingCodexCall | null => {
     for (let idx = activeCallOrder.length - 1; idx >= 0; idx -= 1) {
@@ -1101,12 +1166,21 @@ export function parseCodexTranscript(
             rawLineNumbers: [line.lineNumber],
           });
         }
+        const eventPromptSource = classifyCodexUserPromptSource(
+          msg,
+          Boolean(unwrapped.preamble),
+          "codex_event_user_message",
+        );
         draftItems.push({
           kind: "user_prompt",
           timestampIso: ts,
           text: unwrapped.taskBody,
           rawTextBeforeUnwrap: unwrapped.preamble ? msg : undefined,
-          promptSource: "codex_event_user_message",
+          promptSource: eventPromptSource.promptSource,
+          asyncQuestionReplies: eventPromptSource.asyncQuestionReplies,
+          nativeMessageId: responseUserNativeMessageIdsByKey
+            .get(normalizePromptExactCaseForEnvelopeDedup(msg))
+            ?.shift(),
           sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
           rawLineNumbers: [line.lineNumber],
         });
@@ -1342,8 +1416,8 @@ export function parseCodexTranscript(
         }
 
         if (role === "user") {
-          const realBlocks = textParts.filter((t) => isRealCodexUserText(t)).map((t) => t.trim());
-          if (realBlocks.length === 0) {
+          const combined = readCodexResponseItemRealUserText(payload);
+          if (combined === null) {
             claimRawLineAsMetadata(rawRec, {
               disposition: "removed_noise_or_meta",
               reasonCode: "codex_environment_context_injection",
@@ -1351,7 +1425,6 @@ export function parseCodexTranscript(
             });
             continue;
           }
-          const combined = realBlocks.join("\n\n");
           const key = normalizePromptExactCaseForEnvelopeDedup(combined);
           const quota = eventUserMsgQuota.get(key) ?? 0;
           if (quota > 0) {
@@ -1388,38 +1461,18 @@ export function parseCodexTranscript(
               rawLineNumbers: [line.lineNumber],
             });
           }
-          const asyncQuestionReplies = unwrapped.preamble
-            ? null
-            : parseCodexAsyncQuestionReplyText(combined, (toolCallId, questionIndex) => {
-                const asked = pendingCalls.get(toolCallId);
-                if (!asked || !Array.isArray(asked.argsObj?.questions)) {
-                  return null;
-                }
-                const question: unknown = asked.argsObj.questions[questionIndex];
-                if (!isRecord(question) || !Array.isArray(question.options)) {
-                  return null;
-                }
-                return question.options
-                  .map((option) =>
-                    typeof option === "string"
-                      ? option
-                      : isRecord(option)
-                        ? (asString(option.label) ?? asString(option.title) ?? "")
-                        : "",
-                  )
-                  .filter(Boolean);
-              });
+          const responsePromptSource = classifyCodexUserPromptSource(
+            combined,
+            Boolean(unwrapped.preamble),
+            "codex_response_item_user",
+          );
           draftItems.push({
             kind: "user_prompt",
             timestampIso: ts,
             text: unwrapped.taskBody,
             rawTextBeforeUnwrap: unwrapped.preamble ? combined : undefined,
-            promptSource: asyncQuestionReplies
-              ? "codex_async_question_reply"
-              : isCodexSkillExpansionText(combined)
-                ? "codex_skill_expansion"
-                : "codex_response_item_user",
-            asyncQuestionReplies: asyncQuestionReplies ?? undefined,
+            promptSource: responsePromptSource.promptSource,
+            asyncQuestionReplies: responsePromptSource.asyncQuestionReplies,
             nativeMessageId: asString(payload.id)?.trim() || undefined,
             sourceSpan: spanFromLines(lineIndex, [line.lineNumber], locator),
             rawLineNumbers: [line.lineNumber],

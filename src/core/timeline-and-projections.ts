@@ -1478,6 +1478,15 @@ export function buildSessionExtractionTrace(
         planFilePath,
         approvalEvidence,
         followupInstructionText,
+        ...(draft.followupInstructionSegments && followupInstructionText !== null
+          ? {
+              followupInstructionSegments: redactInputSegmentsConsistently(
+                draft.followupInstructionSegments,
+                followupInstructionText,
+                options.redactSecrets,
+              ),
+            }
+          : {}),
       };
       canonicalItems.push(item);
       totalRedactionHits += hits.length;

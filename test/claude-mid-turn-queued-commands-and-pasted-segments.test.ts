@@ -6,7 +6,7 @@ import {
   splitClaudeCodePastedContentSegments,
   unwrapClaudeCodePastedContentWrappers,
 } from "../src/adapters/claude-adapter.ts";
-import type { CanonicalUserPromptItem } from "../src/core/schema.ts";
+import type { CanonicalPlanLifecycleItem, CanonicalUserPromptItem } from "../src/core/schema.ts";
 import { buildSessionExtractionTrace } from "../src/core/timeline-and-projections.ts";
 
 function toJsonl(records: unknown[]): string {
@@ -47,6 +47,7 @@ function queuedCommandAttachment(input: {
   commandMode?: string;
   origin?: Record<string, unknown> | null;
   humanTurn?: boolean;
+  isMeta?: boolean;
   timestamp?: string;
 }): unknown {
   const timestamp = input.timestamp ?? "2026-12-01T10:00:10Z";
@@ -64,6 +65,7 @@ function queuedCommandAttachment(input: {
       commandMode: input.commandMode ?? "prompt",
       ...(input.origin === null ? {} : { origin: input.origin ?? { kind: "human" } }),
       ...(input.humanTurn === undefined ? {} : { humanTurn: input.humanTurn }),
+      ...(input.isMeta === undefined ? {} : { isMeta: input.isMeta }),
       timestamp,
     },
   };
@@ -156,6 +158,52 @@ test("Claude 排队命令：非人类来源、非 prompt 模式、来历不明�
   for (const line of attachmentLines) {
     assert.equal(line.disposition, "removed_noise_or_meta");
     assert.match(line.dispositionReason, /^claude_queued_command_not_human_prompt/);
+  }
+});
+
+test("Claude 排队命令：attachment 上标了 isMeta 的元消息不产出用户消息，isMeta 为 false 的照常收录", () => {
+  const records = [
+    ...openingTurn(),
+    queuedCommandAttachment({
+      uuid: "att-meta-legacy",
+      prompt: "系统补发的一句提醒。",
+      sourceUuid: "cmd-meta-legacy",
+      origin: null,
+      humanTurn: true,
+      isMeta: true,
+    }),
+    queuedCommandAttachment({
+      uuid: "att-meta-human-origin",
+      prompt: "另一句系统补发的提醒。",
+      sourceUuid: "cmd-meta-human",
+      humanTurn: true,
+      isMeta: true,
+    }),
+    queuedCommandAttachment({
+      uuid: "att-not-meta",
+      prompt: "这句是我自己写的。",
+      sourceUuid: "cmd-not-meta",
+      humanTurn: true,
+      isMeta: false,
+    }),
+  ];
+  const trace = buildSessionExtractionTrace(parseClaudeTranscript(toJsonl(records), "queued.jsonl"));
+  const prompts = trace.canonicalItems.filter(
+    (item): item is CanonicalUserPromptItem => item.kind === "user_prompt",
+  );
+  assert.deepEqual(
+    prompts.map((item) => [item.text, item.sourceSpan.sourceLocator]),
+    [
+      ["先把迁移脚本的草稿写出来。", "u-open"],
+      ["这句是我自己写的。", "att-not-meta"],
+    ],
+  );
+  const metaLines = trace.rawLines.filter((line) => line.lineNumber === 3 || line.lineNumber === 4);
+  assert.equal(metaLines.length, 2);
+  for (const line of metaLines) {
+    assert.equal(line.disposition, "removed_noise_or_meta");
+    assert.equal(line.reasonCode, "claude_queued_command_not_human_prompt");
+    assert.equal(line.dispositionReason, "claude_queued_command_not_human_prompt:isMeta");
   }
 });
 
@@ -318,4 +366,106 @@ test("粘贴分段与脱敏：密钥跨越分段边界时不在任何分段里�
       ["unresolved_after_redaction"],
     );
   }
+});
+
+function planRejectedThenFollowup(followupContent: string): unknown[] {
+  return [
+    ...openingTurn(),
+    {
+      type: "assistant",
+      uuid: "a-plan",
+      timestamp: "2026-12-01T10:01:10Z",
+      message: {
+        id: "msg_plan",
+        content: [
+          {
+            type: "tool_use",
+            id: "tu_plan_1",
+            name: "ExitPlanMode",
+            input: { plan: "# 迁移计划 v1\n直接删除旧列" },
+          },
+        ],
+      },
+    },
+    {
+      type: "user",
+      uuid: "u-plan-rejected",
+      timestamp: "2026-12-01T10:01:20Z",
+      toolDenialKind: "user-rejected",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "tu_plan_1",
+            content: "The user doesn't want to proceed with this tool use.",
+          },
+        ],
+      },
+    },
+    {
+      type: "user",
+      uuid: "u-followup",
+      sessionId: SESSION_ID,
+      isSidechain: false,
+      promptSource: "typed",
+      origin: { kind: "human" },
+      timestamp: "2026-12-01T10:01:30Z",
+      message: { role: "user", content: followupContent },
+    },
+  ];
+}
+
+function rejectedPlanFollowup(records: unknown[]): CanonicalPlanLifecycleItem {
+  const trace = buildSessionExtractionTrace(parseClaudeTranscript(toJsonl(records), "plan.jsonl"));
+  const followups = trace.canonicalItems.filter(
+    (item): item is CanonicalPlanLifecycleItem =>
+      item.kind === "plan_lifecycle_event" && item.stage === "rejected_followup",
+  );
+  assert.equal(followups.length, 1);
+  assert.equal(
+    trace.canonicalItems.filter((item) => item.kind === "user_prompt").length,
+    1,
+    "驳回后的那句输入只落成计划事件，不另出 user_prompt",
+  );
+  return followups[0]!;
+}
+
+test("驳回计划后的输入：含粘贴块时计划事件带分段，坐标相对 followupInstructionText；不含时不带这个字段", () => {
+  const mixed = rejectedPlanFollowup(
+    planRejectedThenFollowup(`照这份清单改：${wrapAsPastedContent("第一步：双写\n第二步：延迟清理")}其余不动。`),
+  );
+  assert.deepEqual(mixed.followupInstructionSegments, [
+    { origin: "typed", text: "照这份清单改：" },
+    { origin: "pasted_content_block", text: "第一步：双写\n第二步：延迟清理" },
+    { origin: "typed", text: "其余不动。" },
+  ]);
+  assert.equal(
+    mixed.followupInstructionSegments?.map((segment) => segment.text).join(""),
+    mixed.followupInstructionText,
+  );
+
+  const pastedOnly = rejectedPlanFollowup(
+    planRejectedThenFollowup(wrapAsPastedContent("不要删旧列，改成双写后延迟清理。")),
+  );
+  assert.equal(pastedOnly.followupInstructionText, "不要删旧列，改成双写后延迟清理。");
+  assert.deepEqual(pastedOnly.followupInstructionSegments, [
+    { origin: "pasted_content_block", text: "不要删旧列，改成双写后延迟清理。" },
+  ]);
+
+  const typedOnly = rejectedPlanFollowup(planRejectedThenFollowup("不要删旧列，改成双写后延迟清理。"));
+  assert.equal(typedOnly.followupInstructionText, "不要删旧列，改成双写后延迟清理。");
+  assert.equal("followupInstructionSegments" in typedOnly, false);
+});
+
+test("驳回计划后的输入与脱敏：密钥跨越分段边界时计划事件的分段里不留明文", () => {
+  const fakeSecretValue = ["hunter2", "Zx9", "Qw7", "Lm4", "Vb1"].join("-");
+  const followup = rejectedPlanFollowup(
+    planRejectedThenFollowup(`password=${wrapAsPastedContent(fakeSecretValue)}`),
+  );
+  assert.ok(followup.followupInstructionText);
+  assert.ok(!followup.followupInstructionText.includes(fakeSecretValue), "整条正文应已遮盖");
+  assert.deepEqual(followup.followupInstructionSegments, [
+    { origin: "unresolved_after_redaction", text: followup.followupInstructionText },
+  ]);
 });

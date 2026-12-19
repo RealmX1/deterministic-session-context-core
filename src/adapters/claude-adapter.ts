@@ -699,16 +699,22 @@ export function parseClaudeTranscript(
         : null;
       const queuedCommandMode = asString(queuedCommand.commandMode);
       const queuedBaseText = readClaudeTextContent(queuedCommand.prompt);
-      const isHumanPrompt =
+      // 排队记录的 isMeta 挂在 attachment 上，外层记录没有，上面的外层 isMeta 检查拦不到。
+      const isQueuedMeta = queuedCommand.isMeta === true;
+      const isHumanSentPromptMode =
         queuedCommandMode === "prompt" &&
         (queuedOriginKind === "human" ||
           (queuedOriginKind === null && queuedCommand.humanTurn === true));
+      const isHumanPrompt = isHumanSentPromptMode && !isQueuedMeta;
       if (!isHumanPrompt || queuedBaseText === null || !queuedBaseText.trim()) {
         claimRawLineAsMetadata(rawRec, {
           disposition: "removed_noise_or_meta",
           reasonCode: "claude_queued_command_not_human_prompt",
-          upstreamValue: queuedOriginKind ?? queuedCommandMode ?? "unknown",
-          detail: `排队命令不是人类发出的 prompt（commandMode=${queuedCommandMode ?? "?"}，origin.kind=${queuedOriginKind ?? "?"}）`,
+          upstreamValue:
+            isHumanSentPromptMode && isQueuedMeta
+              ? "isMeta"
+              : (queuedOriginKind ?? queuedCommandMode ?? "unknown"),
+          detail: `排队命令不是人类发出的 prompt（commandMode=${queuedCommandMode ?? "?"}，origin.kind=${queuedOriginKind ?? "?"}${isQueuedMeta ? "，isMeta=true" : ""}）`,
         });
         continue;
       }
@@ -1224,6 +1230,9 @@ export function parseClaudeTranscript(
         planFilePath: null,
         approvalEvidence: null,
         followupInstructionText: finalText,
+        ...(!unwrapped.preamble && userInput.segments
+          ? { followupInstructionSegments: userInput.segments }
+          : {}),
         sourceSpan: spanFromLines(lineIndex, [line.lineNumber], uuid),
         rawLineNumbers: [line.lineNumber],
       });

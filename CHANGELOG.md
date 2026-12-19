@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased（Parser 2.2.1 — 双写去重不再丢原生消息 ID 与来源分类）
+
+- **修复（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.2.1`。Codex 同一条用户消息双写成 `event_msg:user_message` 与 `response_item` 时保留的是前者，原生消息 ID 与来源分类却只在后者上，去重后丢失。现在不管两种记录谁先谁后，保留下来的那条都带上配对 `response_item` 的 `nativeMessageId`（同文多条按出现顺序一一配对），并按正文形状得到 `codex_skill_expansion` / `codex_async_question_reply`（含 `asyncQuestionReplies`）；普通正文的 `promptSource` 仍是 `codex_event_user_message`，条数、`text` 与行号定位不变。
+- **新增（只增不改）**：Claude 驳回计划后的那句输入（`plan_lifecycle_event`，`stage` 为 `rejected_followup`）含粘贴块时带 `followupInstructionSegments`，含义与 `user_prompt` 的 `inputSegments` 相同，各段拼接恒等于 `followupInstructionText`；不含粘贴块时没有这个字段。
+- **修复**：Claude 排队命令的 `isMeta` 挂在 `attachment` 上；`attachment.isMeta === true` 的记录不再产出用户消息（原因码仍是 `claude_queued_command_not_human_prompt`）。
+
 ## Unreleased（Parser 2.2.0 — 回合中途的用户消息与粘贴块分段）
 
 - **重要行为变更（宿主升级注意）**：`DSCC_PARSER_VERSION` 升至 `2.2.0`。Claude Code 用户在 agent 回合进行中发出的消息只写成 `attachment`（`queued_command`）记录、不写 `user` 记录，此前整条不产出；现在人类来源的这类记录输出为 `user_prompt`（`promptSource` 为 `mid_turn_queued_command`，定位是该 attachment 记录的 uuid），因此同一份转录的用户消息条数、回合切分和严格意图信号都可能增加。非人类来源、非 prompt 模式或来历不明的排队命令不产出用户消息；同一条命令另有 `user` 记录时只算一次。

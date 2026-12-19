@@ -12,7 +12,7 @@ export type { DispositionReasonCode, RawLineClassification };
 
 export type HarnessKind = "claude" | "codex" | "antigravity" | "kimi" | "omp";
 
-export const DSCC_PARSER_VERSION = "2.2.0";
+export const DSCC_PARSER_VERSION = "2.2.1";
 
 export type TranscriptDialect =
   | "claude.native.v1"
@@ -290,7 +290,8 @@ export interface CanonicalUserPromptItem extends CanonicalItemBase {
    */
   inputSegments?: UserPromptInputSegment[];
   /**
-   * 原生记录自带的消息 ID；目前只有 Codex 的 `response_item` 用户消息有。
+   * 原生记录自带的消息 ID；目前只有 Codex 的 `response_item` 用户消息有
+   * （同一条消息双写成 `event_msg` 时保留的是后者，ID 从配对的 `response_item` 带过来）。
    * `sourceSpan.sourceLocator` 对 Codex 是行号，分叉后会变；这个 ID 不变，适合做出处和去重。
    */
   nativeMessageId?: string;
@@ -336,6 +337,11 @@ export interface CanonicalPlanLifecycleItem extends CanonicalItemBase {
   planFilePath: string | null;
   approvalEvidence: string | null;
   followupInstructionText: string | null;
+  /**
+   * 仅当 `rejected_followup` 的输入含粘贴块时存在，含义与 `CanonicalUserPromptItem.inputSegments` 相同：
+   * 按原顺序排列，各段拼接恒等于 `followupInstructionText`；密钥跨越分段边界时并成一段 `unresolved_after_redaction`。
+   */
+  followupInstructionSegments?: UserPromptInputSegment[];
 }
 
 export interface CanonicalToolRejectionItem extends CanonicalItemBase {

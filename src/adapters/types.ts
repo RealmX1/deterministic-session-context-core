@@ -70,6 +70,8 @@ export interface AdapterDraftPlanLifecycle {
   planFilePath: string | null;
   approvalEvidence: string | null;
   followupInstructionText: string | null;
+  /** 驳回计划后的输入含粘贴块时的分段；各段拼接必须等于 `followupInstructionText`。 */
+  followupInstructionSegments?: UserPromptInputSegment[];
   sourceSpan: SourceSpan;
   rawLineNumbers: number[];
 }
